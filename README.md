@@ -463,3 +463,9 @@ This is a documented limitation of Khronos `Vulkan-ValidationLayers` rather than
 
 **Why NoxRHI does not suppress these messages:**
 Following the same approach as upstream RHI layers (such as NVIDIA NRI), `NoxRHI` intentionally leaves native Vulkan validation callbacks unfiltered so genuine synchronization hazards—and future validation coverage once Khronos adds sparse SyncVal support—are never silently masked. When validating sparse workloads on Vulkan, use standard **Core Validation** (disable Synchronization Validation) or filter sparse-specific `SYNC-*` IDs locally inside `vkconfig`.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

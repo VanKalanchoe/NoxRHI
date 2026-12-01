@@ -268,6 +268,9 @@ if(NRI_BUILD_EXAMPLES)
             if(NOXRHI_HAS_STREAMLINE)
                 file(GLOB STREAMLINE_DEBUG_DLLS "${NOXRHI_STREAMLINE_DIR}/bin/x64/development/*.dll")
                 file(GLOB STREAMLINE_RELEASE_DLLS "${NOXRHI_STREAMLINE_DIR}/bin/x64/*.dll")
+                # Exclude NVIDIA Nsight Perf SDK binary (covered by separate proprietary SDK license).
+                list(FILTER STREAMLINE_DEBUG_DLLS EXCLUDE REGEX "sl\\.nvperf\\.dll$")
+                list(FILTER STREAMLINE_RELEASE_DLLS EXCLUDE REGEX "sl\\.nvperf\\.dll$")
                 foreach(SL_DLL ${STREAMLINE_DEBUG_DLLS})
                     add_custom_command(TARGET ${target_name} POST_BUILD
                         COMMAND ${CMAKE_COMMAND} -E $<$<CONFIG:Debug>:copy_if_different>$<$<NOT:$<CONFIG:Debug>>:true>
@@ -282,6 +285,26 @@ if(NRI_BUILD_EXAMPLES)
                             $<TARGET_FILE_DIR:${target_name}>
                     )
                 endforeach()
+                file(GLOB STREAMLINE_LICENSES "${NOXRHI_STREAMLINE_DIR}/bin/x64/*.license.txt")
+                foreach(SL_LIC ${STREAMLINE_LICENSES})
+                    add_custom_command(TARGET ${target_name} POST_BUILD
+                        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SL_LIC}" $<TARGET_FILE_DIR:${target_name}>
+                    )
+                endforeach()
+                if(EXISTS "${NOXRHI_STREAMLINE_DIR}/3rd-party-licenses.md")
+                    add_custom_command(TARGET ${target_name} POST_BUILD
+                        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                            "${NOXRHI_STREAMLINE_DIR}/3rd-party-licenses.md"
+                            "$<TARGET_FILE_DIR:${target_name}>/STREAMLINE_3RD_PARTY_LICENSES.md"
+                    )
+                endif()
+            endif()
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md")
+                add_custom_command(TARGET ${target_name} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+                        "$<TARGET_FILE_DIR:${target_name}>/THIRD_PARTY_NOTICES.md"
+                )
             endif()
             if(NOXRHI_HAS_NRD)
                 add_custom_command(TARGET ${target_name} POST_BUILD
