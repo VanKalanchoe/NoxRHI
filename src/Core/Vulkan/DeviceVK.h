@@ -217,6 +217,7 @@ namespace NRI
         std::atomic<bool> m_deviceLostReported{ false };
         std::mutex m_markerMutex;
         std::unordered_set<std::string> m_markers;
+        std::unordered_set<const void*> m_markerPointers; // (the interned strings' addresses: a checkpoint is ours when listed)
         struct BufferRange
         {
             const void* Buffer = nullptr;

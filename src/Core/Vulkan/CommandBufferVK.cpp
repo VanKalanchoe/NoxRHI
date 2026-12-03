@@ -284,6 +284,9 @@ namespace NRI
     void CommandBufferVK::bindPipeline(PipelineBindPoint bindPoint, Pipeline& pipeline)
     {
         auto* vkPip = dynamic_cast<PipelineVK*>(&pipeline);
+        // GPU crash diagnostics: which shaders the work after this point runs (the crash report's last markers name them).
+        if (m_deviceVK.areCheckpointsEnabled())
+            m_commandBuffers[m_currentFrameIndex].setCheckpointNV(m_deviceVK.internMarker(std::string("bind ") + vkPip->getDebugName()));
 
         if (vkPip->isShaderObject())
         {

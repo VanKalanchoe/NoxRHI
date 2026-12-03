@@ -79,8 +79,13 @@ namespace NRI
         vk::ShaderStageFlagBits determineNextStage(ShaderStage stage);
         vk::Format translateImageFormat(ImageFormat format);
 
+    public:
+        // Its shaders as "file:entry, ..." (GPU crash diagnostics: a checkpoint at every bind names them).
+        const char* getDebugName() const { return m_debugName.c_str(); }
+
     private:
         DeviceVK& m_deviceVK;
+        std::string m_debugName;
         
         // Monolithic path
         vk::raii::Pipeline m_pipeline = nullptr;

@@ -464,6 +464,7 @@ namespace NRI
         {
             if (desc.type == PipelineType::Graphics && shader.stage == ShaderStage::Compute)
                 throw std::runtime_error("PipelineVK graphics pipeline contains a compute shader: " + shader.sourcePath);
+            m_debugName += (m_debugName.empty() ? "" : ", ") + std::filesystem::path(shader.sourcePath).filename().string() + ":" + shader.entryPoint;
         }
 
         // Shader objects are built on the pool (the start-up, compiling what has no cached binary); a hot reload (forceCompile), a

@@ -842,7 +842,8 @@ namespace NRI
         m_diagnosticsEnabled = m_validationEnabled || (diagnosticsEnv && diagnosticsEnv[0] == '1');
         vk::PhysicalDeviceFaultFeaturesEXT faultFeatures{};
         vk::DeviceDiagnosticsConfigCreateInfoNV diagnosticsConfig{
-            .flags = vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableAutomaticCheckpoints | vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableResourceTracking };
+            // (Not the automatic checkpoints: they replace NoxRHI's own markers -- the pass and shader names -- with the driver's.)
+            .flags = vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableResourceTracking };
         bool diagnosticsConfigOn = false;
         if (m_diagnosticsEnabled)
         {
@@ -933,7 +934,9 @@ namespace NRI
     const char* DeviceVK::internMarker(std::string_view marker)
     {
         std::lock_guard lock(m_markerMutex);
-        return m_markers.emplace(marker).first->c_str(); // (node-based: the string never moves)
+        const char* interned = m_markers.emplace(marker).first->c_str(); // (node-based: the string never moves)
+        m_markerPointers.insert(interned);
+        return interned;
     }
 
     void DeviceVK::registerBufferRange(const void* buffer, uint64_t address, uint64_t size)
@@ -988,21 +991,27 @@ namespace NRI
             try
             {
                 const std::vector<vk::CheckpointDataNV> checkpoints = queue.getCheckpointDataNV();
-                const char* top = nullptr;
-                const char* bottom = nullptr;
+                std::string top, bottom;
                 NRI_LOG_ERROR("{} queue: {} checkpoint(s)", name, checkpoints.size());
                 for (const vk::CheckpointDataNV& checkpoint : checkpoints)
                 {
-                    const char* marker = checkpoint.pCheckpointMarker ? static_cast<const char*>(checkpoint.pCheckpointMarker) : "(no marker)";
+                    // Only NoxRHI's own markers are strings (a driver marker would be read as garbage).
+                    bool ours = false;
+                    {
+                        std::lock_guard lock(m_markerMutex);
+                        ours = checkpoint.pCheckpointMarker && m_markerPointers.contains(checkpoint.pCheckpointMarker);
+                    }
+                    const std::string driverMarker = std::format("(driver marker {})", checkpoint.pCheckpointMarker);
+                    const char* marker = ours ? static_cast<const char*>(checkpoint.pCheckpointMarker) : driverMarker.c_str();
                     NRI_LOG_ERROR("  {}: {}", vk::to_string(checkpoint.stage), marker);
                     if (checkpoint.stage == vk::PipelineStageFlagBits::eTopOfPipe)
                         top = marker;
                     if (checkpoint.stage == vk::PipelineStageFlagBits::eBottomOfPipe)
                         bottom = marker;
                 }
-                if (top || bottom)
-                    NRI_LOG_ERROR("  => {} queue stopped after '{}' had finished and '{}' had started: the fault is in the work between.",
-                                  name, bottom ? bottom : "(nothing)", top ? top : "(nothing)");
+                if (!top.empty() || !bottom.empty())
+                    NRI_LOG_ERROR("  => {} queue: the work after {} (finished) up to {} (started) was running -- the fault is there.",
+                                  name, bottom.empty() ? "(nothing)" : bottom, top.empty() ? "(nothing)" : top);
             }
             catch (const std::exception& error)
             {
