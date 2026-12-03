@@ -285,6 +285,7 @@ namespace nri
         uint64_t getDeviceAddress() const { return nriGetBufferDeviceAddress(m_handle); }
         uint64_t getSize() const { return nriGetBufferSize(m_handle); }
         uint64_t getSparsePageSize() const { return nriGetBufferSparsePageSize(m_handle); }
+        void setDebugName(const char* name) { nriSetBufferDebugName(m_handle, name); }
 
     private:
         NriBuffer m_handle = nullptr;

@@ -491,6 +491,8 @@ namespace nri
             entry.Name = key;
             entry.Kind = RGResourceKind::History;
             entry.Key = history.Key;
+            if (created)
+                history.Buffers[i]->Handle.setDebugName(key); // (free unless the device's diagnostics are on)
             entry.Buffer = history.Buffers[i]->Handle.handle();
             entry.ReadSlot = history.Buffers[i]->ReadSlot;
             entry.WriteSlot = history.Buffers[i]->WriteSlot;
@@ -1201,6 +1203,10 @@ namespace nri
         {
             BufferEntry& entry = m_Buffers[index];
             RGResourcePool::BufferEntry& buffer = m_Pool.AcquireTransientBuffer(entry.Key, entry.FirstPass, entry.LastPass);
+            // Pooled buffers serve another resource each frame: named after this frame's (free unless the device's diagnostics are
+            // on -- then a GPU crash report says which resource a faulting address belonged to).
+            if (entry.Name)
+                buffer.Handle.setDebugName(entry.Name);
             entry.Buffer = buffer.Handle.handle();
             entry.ReadSlot = buffer.ReadSlot;
             entry.WriteSlot = buffer.WriteSlot;

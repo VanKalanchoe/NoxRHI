@@ -1,3 +1,4 @@
+#include "Diagnostics.h"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -157,6 +158,8 @@ namespace
     {
         NRI::SetLastError(e.what());
         NRI_LOG_ERROR("{}", e.what());
+        if (const NRI::ExceptionObserver observer = NRI::g_exceptionObserver.load())
+            observer(e);
         return NRI_ERROR_INTERNAL;
     }
 
@@ -1135,6 +1138,12 @@ uint64_t NRI_CALL nriGetBufferSize(NriBuffer buffer)
 uint64_t NRI_CALL nriGetBufferSparsePageSize(NriBuffer buffer)
 {
     return buffer && buffer->impl ? buffer->impl->getSparsePageSize() : 0;
+}
+
+void NRI_CALL nriSetBufferDebugName(NriBuffer buffer, const char* name)
+{
+    if (buffer && buffer->impl && name)
+        buffer->impl->setDebugName(name);
 }
 
 // -----------------------------------------------------------------------------

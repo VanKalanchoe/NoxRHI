@@ -64,6 +64,8 @@ namespace NRI
         bool hasDedicatedTransferQueue() const override { return m_copyQueue != nullptr; }
         bool hasAsyncComputeQueue() const override { return m_computeQueue != nullptr; }
         bool isMemoryBudgetSupported() const override { return true; }
+        // DRED on (validation, or NOXRHI_D3D12_DRED=1): resources get their debug names (DRED's page fault report names them).
+        bool isDredEnabled() const { return m_dredEnabled; }
         HWND getWindowHandle() const { return m_hwnd; }
         const std::string& getShaderCacheDir() const override { return m_shaderCacheDir; }
         StreamlineContext* getStreamlineContext() const override { return m_streamline.get(); }

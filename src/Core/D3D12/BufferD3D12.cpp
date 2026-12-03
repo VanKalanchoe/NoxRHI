@@ -87,4 +87,13 @@ namespace NRI
             m_mappedPtr = nullptr;
         }
     }
+
+    void BufferD3D12::setDebugName(const char* name)
+    {
+        if (!m_deviceD3D12.isDredEnabled() || m_debugName == name || !getNativeBuffer())
+            return;
+        m_debugName = name;
+        const std::wstring wide(m_debugName.begin(), m_debugName.end()); // (pass and resource names are ASCII)
+        getNativeBuffer()->SetName(wide.c_str());
+    }
 }

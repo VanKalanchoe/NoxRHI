@@ -16,6 +16,7 @@
 #endif
 
 #include "../Log.h"
+#include "../Diagnostics.h"
 #include "../../Extensions/ShaderCompiler/ShaderCompiler.h"
 #include "../../Extensions/Upscaler/StreamlineContext.h"
 #include "SwapchainVK.h"
@@ -340,6 +341,11 @@ namespace NRI
     {
         if (m_shuttingDown)
             return;
+        if (s_diagnosticsDevice.load() == this)
+        {
+            g_exceptionObserver.store(nullptr);
+            s_diagnosticsDevice.store(nullptr);
+        }
         if (*m_device)
         {
             try { m_device.waitIdle(); } catch (...) {}
@@ -445,28 +451,50 @@ namespace NRI
             m_debugUtilsEnabled = true;
         }
 
-        // NOXRHI_VK_SYNC_VALIDATION=1 (with validation on): the validation layer's synchronization validation too -- missing or wrong
-        // barriers between passes, and between NoxRHI's work and an extension's (NRD, Streamline), reported as validation errors. Slow;
-        // for hunting a hazard. (VK_EXT_validation_features, which the validation layer provides.)
-        const vk::ValidationFeatureEnableEXT syncValidation = vk::ValidationFeatureEnableEXT::eSynchronizationValidation;
-        vk::ValidationFeaturesEXT validationFeatures{ .enabledValidationFeatureCount = 1, .pEnabledValidationFeatures = &syncValidation };
-        bool syncValidationOn = false;
-        if (const char* env = std::getenv("NOXRHI_VK_SYNC_VALIDATION"); env && env[0] == '1')
+        // With validation on, more of the validation layer's checks (VK_EXT_validation_features), each by an environment variable:
+        // NOXRHI_VK_SYNC_VALIDATION=1 -- synchronization validation: missing or wrong barriers between passes, and between NoxRHI's
+        //   work and an extension's (NRD, Streamline). Slow; for hunting a hazard.
+        // NOXRHI_VK_GPU_VALIDATION=1 -- GPU-assisted validation: out-of-bounds buffer device address reads and writes, bad descriptor
+        //   indexes, reported as validation errors with the shader and the instruction (instead of a lost device). Slow.
+        // NOXRHI_VK_DEBUG_PRINTF=1 -- printf() in shaders (Slang's printf) is printed in the log. (Not together with GPU validation.)
+        std::vector<vk::ValidationFeatureEnableEXT> validationEnables;
+        auto envOn = [](const char* name) { const char* env = std::getenv(name); return env && env[0] == '1'; };
+        const bool wantSync = envOn("NOXRHI_VK_SYNC_VALIDATION");
+        const bool wantGpu = envOn("NOXRHI_VK_GPU_VALIDATION");
+        const bool wantPrintf = envOn("NOXRHI_VK_DEBUG_PRINTF");
+        if (wantSync || wantGpu || wantPrintf)
         {
             const auto layerExtensions = m_validationEnabled ? m_context.enumerateInstanceExtensionProperties(std::string(validationLayers.front()))
                                                              : std::vector<vk::ExtensionProperties>{};
             if (std::ranges::any_of(layerExtensions, [](const auto& e) { return strcmp(e.extensionName, vk::EXTValidationFeaturesExtensionName) == 0; }))
             {
                 requiredExtensions.push_back(vk::EXTValidationFeaturesExtensionName);
-                syncValidationOn = true;
+                if (wantSync)
+                    validationEnables.push_back(vk::ValidationFeatureEnableEXT::eSynchronizationValidation);
+                if (wantGpu)
+                {
+                    validationEnables.push_back(vk::ValidationFeatureEnableEXT::eGpuAssisted);
+                    validationEnables.push_back(vk::ValidationFeatureEnableEXT::eGpuAssistedReserveBindingSlot);
+                }
+                else if (wantPrintf)
+                {
+                    validationEnables.push_back(vk::ValidationFeatureEnableEXT::eDebugPrintf);
+                    m_debugPrintfEnabled = true;
+                }
+                if (wantGpu && wantPrintf)
+                    NRI_LOG_WARN("NOXRHI_VK_DEBUG_PRINTF is ignored while NOXRHI_VK_GPU_VALIDATION is on (the layer runs one of them).");
             }
             else
-                NRI_LOG_WARN("NOXRHI_VK_SYNC_VALIDATION: needs the validation layer (a Debug build, the Vulkan SDK installed); not enabled.");
+                NRI_LOG_WARN("NOXRHI_VK_SYNC_VALIDATION / GPU_VALIDATION / DEBUG_PRINTF: need the validation layer (a Debug build, the Vulkan SDK "
+                             "installed); not enabled.");
         }
+        const bool syncValidationOn = std::ranges::find(validationEnables, vk::ValidationFeatureEnableEXT::eSynchronizationValidation) != validationEnables.end();
+        vk::ValidationFeaturesEXT validationFeatures{ .enabledValidationFeatureCount = static_cast<uint32_t>(validationEnables.size()),
+                                                      .pEnabledValidationFeatures = validationEnables.data() };
 
         vk::InstanceCreateInfo createInfo
         {
-            .pNext = syncValidationOn ? &validationFeatures : nullptr,
+            .pNext = validationEnables.empty() ? nullptr : &validationFeatures,
             .pApplicationInfo = &appInfo,
             .enabledLayerCount = static_cast<uint32_t>(requiredLayers.size()),
             .ppEnabledLayerNames = requiredLayers.data(),
@@ -476,6 +504,13 @@ namespace NRI
         m_instance = vk::raii::Instance(m_context, createInfo);
         if (syncValidationOn)
             NRI_LOG_WARN("Vulkan synchronization validation on (NOXRHI_VK_SYNC_VALIDATION=1): hazards are reported as validation errors.");
+        for (const vk::ValidationFeatureEnableEXT enable : validationEnables)
+        {
+            if (enable == vk::ValidationFeatureEnableEXT::eGpuAssisted)
+                NRI_LOG_WARN("Vulkan GPU-assisted validation on (NOXRHI_VK_GPU_VALIDATION=1): out-of-bounds buffer accesses are reported as validation errors.");
+            if (enable == vk::ValidationFeatureEnableEXT::eDebugPrintf)
+                NRI_LOG_WARN("Vulkan shader printf on (NOXRHI_VK_DEBUG_PRINTF=1): printf() in shaders goes to the log.");
+        }
         VULKAN_HPP_DEFAULT_DISPATCHER.init(*m_instance, vkGetInstanceProcAddr);
     }
 
@@ -486,6 +521,8 @@ namespace NRI
 
         vk::DebugUtilsMessageSeverityFlagsEXT severityFlags(vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
             vk::DebugUtilsMessageSeverityFlagBitsEXT::eError);
+        if (m_debugPrintfEnabled) // (shader printf arrives as info messages)
+            severityFlags |= vk::DebugUtilsMessageSeverityFlagBitsEXT::eInfo;
         vk::DebugUtilsMessageTypeFlagsEXT messageTypeFlags(
             vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral | vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance | vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation);
         vk::DebugUtilsMessengerCreateInfoEXT debugUtilsMessengerCreateInfoEXT{
@@ -798,6 +835,42 @@ namespace NRI
         if (!computeDerivativesEnabled)
             featureChain.unlink<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
 
+        // GPU crash diagnostics: with validation, or NOXRHI_VK_DIAGNOSTICS=1 in a build without it. A checkpoint at every debug label
+        // (NVIDIA), the driver's own automatic checkpoints and resource tracking (NVIDIA's diagnostics config), the device fault (the
+        // faulting addresses: VK_EXT_device_fault). On a lost device reportDeviceLost prints them.
+        const char* diagnosticsEnv = std::getenv("NOXRHI_VK_DIAGNOSTICS");
+        m_diagnosticsEnabled = m_validationEnabled || (diagnosticsEnv && diagnosticsEnv[0] == '1');
+        vk::PhysicalDeviceFaultFeaturesEXT faultFeatures{};
+        vk::DeviceDiagnosticsConfigCreateInfoNV diagnosticsConfig{
+            .flags = vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableAutomaticCheckpoints | vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableResourceTracking };
+        bool diagnosticsConfigOn = false;
+        if (m_diagnosticsEnabled)
+        {
+            if (isExtensionAvailable(vk::NVDeviceDiagnosticCheckpointsExtensionName))
+            {
+                addIfNotPresent(vk::NVDeviceDiagnosticCheckpointsExtensionName);
+                m_checkpointsEnabled = true;
+            }
+            if (isExtensionAvailable(vk::NVDeviceDiagnosticsConfigExtensionName))
+            {
+                addIfNotPresent(vk::NVDeviceDiagnosticsConfigExtensionName);
+                diagnosticsConfigOn = true;
+            }
+            if (isExtensionAvailable(vk::EXTDeviceFaultExtensionName))
+            {
+                const auto faultSupport = m_physicalDevice.template getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFaultFeaturesEXT>();
+                if (faultSupport.template get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault)
+                {
+                    addIfNotPresent(vk::EXTDeviceFaultExtensionName);
+                    faultFeatures.deviceFault = vk::True;
+                    vk::PhysicalDeviceFeatures2& features2 = featureChain.get<vk::PhysicalDeviceFeatures2>();
+                    faultFeatures.pNext = features2.pNext;
+                    features2.pNext = &faultFeatures;
+                    m_deviceFaultEnabled = true;
+                }
+            }
+        }
+
         float queuePriority = 0.5f;
         std::array<vk::DeviceQueueCreateInfo, 3> deviceQueueCreateInfos{};
         for (uint32_t index = 0; index < m_sharedQueueFamilyCount; ++index)
@@ -807,8 +880,9 @@ namespace NRI
                 .pQueuePriorities = &queuePriority
             };
 
+        diagnosticsConfig.pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>();
         vk::DeviceCreateInfo deviceCreateInfo{
-            .pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
+            .pNext = diagnosticsConfigOn ? static_cast<const void*>(&diagnosticsConfig) : static_cast<const void*>(&featureChain.get<vk::PhysicalDeviceFeatures2>()),
             .queueCreateInfoCount = m_sharedQueueFamilyCount,
             .pQueueCreateInfos = deviceQueueCreateInfos.data(),
             .enabledExtensionCount = static_cast<uint32_t>(enabledDeviceExtensions.size()),
@@ -841,6 +915,170 @@ namespace NRI
                                                                        : std::string("none (compute runs on the graphics queue)"));
 
         VULKAN_HPP_DEFAULT_DISPATCHER.init(*m_instance, vkGetInstanceProcAddr, *m_device, vkGetDeviceProcAddr);
+
+        if (m_diagnosticsEnabled)
+        {
+            s_diagnosticsDevice.store(this);
+            g_exceptionObserver.store(&DeviceVK::observeException);
+            NRI_LOG_WARN("Vulkan GPU crash diagnostics on ({}): checkpoints at every pass {}, driver checkpoints / resource tracking {}, "
+                         "device fault addresses {}, buffer names in the report. A lost device prints a GPU crash report. "
+                         "(NOXRHI_VK_GPU_VALIDATION=1: out-of-bounds buffer reads as validation errors; NOXRHI_VK_DEBUG_PRINTF=1: shader printf.)",
+                         m_validationEnabled ? "validation" : "NOXRHI_VK_DIAGNOSTICS=1", m_checkpointsEnabled ? "on" : "off (not an NVIDIA driver)",
+                         diagnosticsConfigOn ? "on" : "off", m_deviceFaultEnabled ? "on" : "off (VK_EXT_device_fault not supported)");
+        }
+    }
+
+    // ---- GPU crash diagnostics ------------------------------------------------------------------------------------------------
+
+    const char* DeviceVK::internMarker(std::string_view marker)
+    {
+        std::lock_guard lock(m_markerMutex);
+        return m_markers.emplace(marker).first->c_str(); // (node-based: the string never moves)
+    }
+
+    void DeviceVK::registerBufferRange(const void* buffer, uint64_t address, uint64_t size)
+    {
+        if (!m_diagnosticsEnabled || address == 0)
+            return;
+        std::lock_guard lock(m_bufferRangeMutex);
+        m_bufferRanges[address] = BufferRange{ buffer, size, {} };
+    }
+
+    void DeviceVK::unregisterBufferRange(const void* buffer, uint64_t address)
+    {
+        if (!m_diagnosticsEnabled || address == 0)
+            return;
+        std::lock_guard lock(m_bufferRangeMutex);
+        if (const auto found = m_bufferRanges.find(address); found != m_bufferRanges.end() && found->second.Buffer == buffer)
+            m_bufferRanges.erase(found);
+    }
+
+    void DeviceVK::nameBufferRange(const void* buffer, uint64_t address, const std::string& name)
+    {
+        if (!m_diagnosticsEnabled || address == 0)
+            return;
+        std::lock_guard lock(m_bufferRangeMutex);
+        if (const auto found = m_bufferRanges.find(address); found != m_bufferRanges.end() && found->second.Buffer == buffer)
+            found->second.Name = name;
+    }
+
+    void DeviceVK::observeException(const std::exception& error)
+    {
+        if (dynamic_cast<const vk::DeviceLostError*>(&error) == nullptr)
+            return;
+        if (DeviceVK* device = s_diagnosticsDevice.load())
+            device->reportDeviceLost();
+    }
+
+    void DeviceVK::reportDeviceLost()
+    {
+        if (m_deviceLostReported.exchange(true))
+            return;
+        NRI_LOG_ERROR("==== GPU crash report (Vulkan, device lost) ====");
+
+        // Where each queue stopped: per pipeline stage the last checkpoint it reached. The work between the bottom-of-pipe marker
+        // (finished) and the top-of-pipe marker (started) is what was running -- with automatic checkpoints the driver's own markers
+        // for draws and dispatches appear too.
+        auto queueReport = [this](const char* name, vk::raii::Queue& queue)
+        {
+            if (!*queue)
+                return;
+            if (!m_checkpointsEnabled)
+                return;
+            try
+            {
+                const std::vector<vk::CheckpointDataNV> checkpoints = queue.getCheckpointDataNV();
+                const char* top = nullptr;
+                const char* bottom = nullptr;
+                NRI_LOG_ERROR("{} queue: {} checkpoint(s)", name, checkpoints.size());
+                for (const vk::CheckpointDataNV& checkpoint : checkpoints)
+                {
+                    const char* marker = checkpoint.pCheckpointMarker ? static_cast<const char*>(checkpoint.pCheckpointMarker) : "(no marker)";
+                    NRI_LOG_ERROR("  {}: {}", vk::to_string(checkpoint.stage), marker);
+                    if (checkpoint.stage == vk::PipelineStageFlagBits::eTopOfPipe)
+                        top = marker;
+                    if (checkpoint.stage == vk::PipelineStageFlagBits::eBottomOfPipe)
+                        bottom = marker;
+                }
+                if (top || bottom)
+                    NRI_LOG_ERROR("  => {} queue stopped after '{}' had finished and '{}' had started: the fault is in the work between.",
+                                  name, bottom ? bottom : "(nothing)", top ? top : "(nothing)");
+            }
+            catch (const std::exception& error)
+            {
+                NRI_LOG_ERROR("{} queue: no checkpoints ({})", name, error.what());
+            }
+        };
+        queueReport("Graphics", m_queue);
+        if (hasDedicatedTransferQueue())
+            queueReport("Transfer", m_transferQueue);
+        if (hasAsyncComputeQueue())
+            queueReport("Async compute", m_computeQueue);
+        if (!m_checkpointsEnabled)
+            NRI_LOG_ERROR("No checkpoints: VK_NV_device_diagnostic_checkpoints is not available (NVIDIA drivers only).");
+
+        // The device fault: what failed, at which addresses -- and the registered buffers they fall in (or lie next to).
+        if (m_deviceFaultEnabled && m_device.getDispatcher()->vkGetDeviceFaultInfoEXT)
+        {
+            const auto getFault = m_device.getDispatcher()->vkGetDeviceFaultInfoEXT;
+            VkDeviceFaultCountsEXT counts{ VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+            if (getFault(static_cast<VkDevice>(*m_device), &counts, nullptr) == VK_SUCCESS)
+            {
+                std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+                std::vector<VkDeviceFaultVendorInfoEXT> vendor(counts.vendorInfoCount);
+                counts.vendorBinarySize = 0;
+                VkDeviceFaultInfoEXT info{ VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT };
+                info.pAddressInfos = addresses.empty() ? nullptr : addresses.data();
+                info.pVendorInfos = vendor.empty() ? nullptr : vendor.data();
+                const VkResult result = getFault(static_cast<VkDevice>(*m_device), &counts, &info);
+                NRI_LOG_ERROR("Device fault: '{}' ({} address(es), {} vendor record(s){})", info.description, counts.addressInfoCount,
+                              counts.vendorInfoCount, result == VK_INCOMPLETE ? ", incomplete" : "");
+                auto typeName = [](VkDeviceFaultAddressTypeEXT type)
+                {
+                    switch (type)
+                    {
+                    case VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT: return "none";
+                    case VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT: return "invalid read";
+                    case VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT: return "invalid write";
+                    case VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT: return "invalid execute";
+                    case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT: return "instruction pointer (unknown)";
+                    case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT: return "instruction pointer (invalid)";
+                    case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT: return "instruction pointer (fault)";
+                    default: return "unknown";
+                    }
+                };
+                std::lock_guard lock(m_bufferRangeMutex);
+                for (const VkDeviceFaultAddressInfoEXT& address : addresses)
+                {
+                    const uint64_t at = address.reportedAddress;
+                    NRI_LOG_ERROR("  {} at 0x{:x} (precision {} bytes)", typeName(address.addressType), at, address.addressPrecision);
+                    auto describe = [](const BufferRange& range, uint64_t base)
+                    {
+                        return std::format("'{}' (0x{:x}, {} bytes)", range.Name.empty() ? std::string("unnamed buffer") : range.Name, base, range.Size);
+                    };
+                    auto above = m_bufferRanges.upper_bound(at);
+                    if (above != m_bufferRanges.begin())
+                    {
+                        const auto below = std::prev(above);
+                        if (at < below->first + below->second.Size)
+                            NRI_LOG_ERROR("    inside buffer {} at offset {}", describe(below->second, below->first), at - below->first);
+                        else
+                            NRI_LOG_ERROR("    {} bytes past the end of buffer {}", at - (below->first + below->second.Size), describe(below->second, below->first));
+                    }
+                    if (above != m_bufferRanges.end())
+                        NRI_LOG_ERROR("    {} bytes before buffer {}", above->first - at, describe(above->second, above->first));
+                    if (at < 0x10000)
+                        NRI_LOG_ERROR("    (a null or tiny address: a buffer reference that was 0 -- an unset address in a struct or push constant)");
+                }
+                for (const VkDeviceFaultVendorInfoEXT& record : vendor)
+                    NRI_LOG_ERROR("  vendor: '{}' code 0x{:x} data 0x{:x}", record.description, record.vendorFaultCode, record.vendorFaultData);
+            }
+            else
+                NRI_LOG_ERROR("Device fault: vkGetDeviceFaultInfoEXT returned nothing");
+        }
+        else
+            NRI_LOG_ERROR("No device fault info: VK_EXT_device_fault is not available{}.", m_diagnosticsEnabled ? "" : " (diagnostics off)");
+        NRI_LOG_ERROR("==== end of the GPU crash report ====");
     }
 
     void DeviceVK::initDeviceCapabilities()
@@ -917,12 +1155,24 @@ namespace NRI
                                                              const vk::DebugUtilsMessengerCallbackDataEXT* pCallbackData,
                                                              void* pUserData)
     {
+        // The render graph pass the message came from (its debug label, innermost last), when the layer knows it.
+        std::string pass;
+        if (pCallbackData->cmdBufLabelCount > 0 && pCallbackData->pCmdBufLabels)
+        {
+            for (uint32_t i = 0; i < pCallbackData->cmdBufLabelCount; ++i)
+                if (pCallbackData->pCmdBufLabels[i].pLabelName)
+                    pass += (pass.empty() ? " [in: " : " > ") + std::string(pCallbackData->pCmdBufLabels[i].pLabelName);
+            if (!pass.empty())
+                pass += "]";
+        }
         if (severity >= vk::DebugUtilsMessageSeverityFlagBitsEXT::eError)
-            NRI_LOG_ERROR("Vulkan validation ({}): {}", to_string(type), pCallbackData->pMessage);
+            NRI_LOG_ERROR("Vulkan validation ({}): {}{}", to_string(type), pCallbackData->pMessage, pass);
         else if (severity >= vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning)
-            NRI_LOG_WARN("Vulkan validation ({}): {}", to_string(type), pCallbackData->pMessage);
-        else
-            NRI_LOG_INFO("Vulkan validation ({}): {}", to_string(type), pCallbackData->pMessage);
+            NRI_LOG_WARN("Vulkan validation ({}): {}{}", to_string(type), pCallbackData->pMessage, pass);
+        else if (pCallbackData->pMessage && std::strstr(pCallbackData->pMessage, "DebugPrintf"))
+            NRI_LOG_INFO("Shader printf: {}{}", pCallbackData->pMessage, pass);
+        else if (severity >= vk::DebugUtilsMessageSeverityFlagBitsEXT::eInfo && !(type & vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral))
+            NRI_LOG_INFO("Vulkan validation ({}): {}{}", to_string(type), pCallbackData->pMessage, pass);
 
         return vk::False;
     }

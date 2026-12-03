@@ -54,5 +54,7 @@ namespace NRI
         virtual uint64_t getSize() const = 0;
         // Bytes of a sparse buffer's page (the unit memory is bound in); 0 for a buffer that is not sparse.
         virtual uint64_t getSparsePageSize() const { return 0; }
+        // A name for debugging (validation messages, GPU crash reports, captures). Free unless the device's diagnostics are on.
+        virtual void setDebugName(const char* name) { (void)name; }
     };
 }

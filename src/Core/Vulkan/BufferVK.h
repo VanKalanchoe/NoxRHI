@@ -2,6 +2,7 @@
 #include "../Buffer.h"
 #include "MemoryAllocatorVK.h"
 
+#include <string>
 #include <vector>
 
 namespace NRI
@@ -12,7 +13,7 @@ namespace NRI
     {
     public:
         BufferVK(DeviceVK& device, const BufferDesc& desc);
-        ~BufferVK() override = default;
+        ~BufferVK() override;
         
         void* map(uint64_t offset, uint64_t size) override;
         void unmap() override;
@@ -20,6 +21,9 @@ namespace NRI
         uint64_t getDeviceAddress() const override { return m_allocatedBuffer.address; };
         uint64_t getSize() const override { return m_allocatedBuffer.size; };
         uint64_t getSparsePageSize() const override { return m_sparsePageSize; }
+        // With the device's diagnostics on: the Vulkan object name (validation messages) and the name in the device's buffer list
+        // (a GPU crash report says which buffer a faulting address lies in).
+        void setDebugName(const char* name) override;
         
         vk::raii::Buffer& getNativeBuffer()
         {
@@ -42,5 +46,6 @@ namespace NRI
         vk::MemoryRequirements m_sparseRequirements{};
         uint64_t m_sparsePageSize = 0;
         std::vector<vma::raii::Allocation> m_sparsePages;
+        std::string m_debugName;
     };   
 }

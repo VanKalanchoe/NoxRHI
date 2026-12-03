@@ -106,6 +106,7 @@ namespace NRI
     {
         m_currentFrameIndex = index;
         m_boundResourceHeap = m_boundSamplerHeap = nullptr;
+        m_labelStack.clear();
 
         if (m_resetOnBegin)
             m_commandBuffers[index].reset();
@@ -1259,11 +1260,24 @@ vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eDepthStencilA
     {
         if (m_deviceVK.isDebugUtilsEnabled())
             m_commandBuffers[m_currentFrameIndex].beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{ .pLabelName = label });
+        // GPU crash diagnostics: a checkpoint where the labelled work (a render graph pass) starts and one where it ends -- a lost
+        // device's report names the pass each queue was in (DeviceVK::reportDeviceLost).
+        if (m_deviceVK.areCheckpointsEnabled())
+        {
+            const char* name = label ? label : "(unnamed)";
+            m_labelStack.push_back(name);
+            m_commandBuffers[m_currentFrameIndex].setCheckpointNV(m_deviceVK.internMarker(std::string("begin '") + name + "'"));
+        }
     }
 
     void CommandBufferVK::endDebugLabel()
     {
         if (m_deviceVK.isDebugUtilsEnabled())
             m_commandBuffers[m_currentFrameIndex].endDebugUtilsLabelEXT();
+        if (m_deviceVK.areCheckpointsEnabled() && !m_labelStack.empty())
+        {
+            m_commandBuffers[m_currentFrameIndex].setCheckpointNV(m_deviceVK.internMarker(std::string("end '") + m_labelStack.back() + "'"));
+            m_labelStack.pop_back();
+        }
     }
 }

@@ -46,6 +46,9 @@ NRI_API void NRI_CALL nriUnmapBuffer(NriBuffer buffer);
 NRI_API uint64_t NRI_CALL nriGetBufferDeviceAddress(NriBuffer buffer);
 NRI_API uint64_t NRI_CALL nriGetBufferSize(NriBuffer buffer);
 NRI_API uint64_t NRI_CALL nriGetBufferSparsePageSize(NriBuffer buffer);
+// A name for debugging: validation messages, the Vulkan GPU crash report (which buffer a faulting address lies in), captures. Free
+// unless the device's diagnostics are on (validation, or NOXRHI_VK_DIAGNOSTICS=1 / NOXRHI_D3D12_DRED=1).
+NRI_API void NRI_CALL nriSetBufferDebugName(NriBuffer buffer, const char* name);
 
 // -----------------------------------------------------------------------------
 // Texture

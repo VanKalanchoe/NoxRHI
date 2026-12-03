@@ -115,5 +115,7 @@ namespace NRI
         // The heaps bound last in this recording (restoreBindingsAfterExternalWork binds them again)
         DescriptorHeap* m_boundResourceHeap = nullptr;
         DescriptorHeap* m_boundSamplerHeap = nullptr;
+        // The open debug labels (GPU crash diagnostics: each label's end checkpoint names it).
+        std::vector<const char*> m_labelStack;
     };
 }

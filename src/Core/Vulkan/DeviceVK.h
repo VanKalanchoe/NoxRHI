@@ -1,8 +1,12 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -50,6 +54,19 @@ namespace NRI
         CalibratedTimestamps getCalibratedTimestamps() const { return m_calibratedTimestamps; }
         vk::TimeDomainKHR getHostTimeDomain() const { return m_hostTimeDomain; }
         bool isDebugUtilsEnabled() const { return m_debugUtilsEnabled; }
+
+        // GPU crash diagnostics (with validation, or NOXRHI_VK_DIAGNOSTICS=1): a checkpoint at every debug label (the render graph's
+        // passes) on NVIDIA (VK_NV_device_diagnostic_checkpoints), the device fault's addresses (VK_EXT_device_fault), buffer names,
+        // and on a lost device a report of where each queue stopped and which buffer the faulting address lies in.
+        bool areDiagnosticsEnabled() const { return m_diagnosticsEnabled; }
+        bool areCheckpointsEnabled() const { return m_checkpointsEnabled; }
+        // A marker string that lives as long as the device (a checkpoint keeps only the pointer).
+        const char* internMarker(std::string_view marker);
+        void registerBufferRange(const void* buffer, uint64_t address, uint64_t size);
+        void unregisterBufferRange(const void* buffer, uint64_t address);
+        void nameBufferRange(const void* buffer, uint64_t address, const std::string& name);
+        // Logs the GPU crash report (once): each queue's last checkpoints, the device fault, the buffers around its addresses.
+        void reportDeviceLost();
         uint32_t getQueueIndex() const { return m_queueIndex; }
         uint32_t getTransferQueueIndex() const { return m_transferQueueIndex; }
         uint32_t getComputeQueueIndex() const { return m_computeQueueIndex; }
@@ -131,6 +148,8 @@ namespace NRI
         vk::SurfaceFormatKHR chooseSurfaceFormat();
         vk::SurfaceFormatKHR chooseSwapSurfaceFormat(const std::vector<vk::SurfaceFormatKHR>& availableFormats);
         void freeRetiredSparseMemory();
+        static void observeException(const std::exception& error);
+        static inline std::atomic<DeviceVK*> s_diagnosticsDevice{ nullptr };
 
     private:
         bool m_deviceInitialized = false;
@@ -189,5 +208,22 @@ namespace NRI
         };
 
         vk::PhysicalDeviceRayTracingPipelinePropertiesKHR m_rtPipelineProperties{};
+
+        // GPU crash diagnostics (areDiagnosticsEnabled).
+        bool m_diagnosticsEnabled = false;
+        bool m_debugPrintfEnabled = false;
+        bool m_checkpointsEnabled = false;
+        bool m_deviceFaultEnabled = false;
+        std::atomic<bool> m_deviceLostReported{ false };
+        std::mutex m_markerMutex;
+        std::unordered_set<std::string> m_markers;
+        struct BufferRange
+        {
+            const void* Buffer = nullptr;
+            uint64_t Size = 0;
+            std::string Name;
+        };
+        std::mutex m_bufferRangeMutex;
+        std::map<uint64_t, BufferRange> m_bufferRanges; // by device address (buffers with one)
     };
 }

@@ -126,10 +126,38 @@ namespace NRI
             m_allocatedBuffer.size = desc.size;
             if (usageFlags & vk::BufferUsageFlagBits2::eShaderDeviceAddress)
                 m_allocatedBuffer.address = m_deviceVK.getDevice().getBufferAddress(vk::BufferDeviceAddressInfo{ .buffer = *m_sparseBuffer });
+            m_deviceVK.registerBufferRange(this, m_allocatedBuffer.address, m_allocatedBuffer.size);
             return;
         }
 
         m_allocatedBuffer = m_deviceVK.getAllocator().createBuffer(desc.size, usageFlags, memoryUsage, allocFlags, {}, queueFamilies);
+        m_deviceVK.registerBufferRange(this, m_allocatedBuffer.address, m_allocatedBuffer.size);
+    }
+
+    BufferVK::~BufferVK()
+    {
+        m_deviceVK.unregisterBufferRange(this, m_allocatedBuffer.address);
+    }
+
+    void BufferVK::setDebugName(const char* name)
+    {
+        if (!m_deviceVK.areDiagnosticsEnabled() || m_debugName == name)
+            return;
+        m_debugName = name;
+        if (m_deviceVK.isDebugUtilsEnabled() && *getNativeBuffer())
+        {
+            try
+            {
+                m_deviceVK.getDevice().setDebugUtilsObjectNameEXT(vk::DebugUtilsObjectNameInfoEXT{
+                    .objectType = vk::ObjectType::eBuffer,
+                    .objectHandle = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(*getNativeBuffer())),
+                    .pObjectName = m_debugName.c_str() });
+            }
+            catch (const std::exception&)
+            {
+            }
+        }
+        m_deviceVK.nameBufferRange(this, m_allocatedBuffer.address, m_debugName);
     }
 
     bool BufferVK::prepareSparseBinds(std::span<const SparsePageRange> commits, std::span<const SparsePageRange> releases,

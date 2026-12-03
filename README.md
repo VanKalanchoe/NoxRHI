@@ -253,7 +253,7 @@ Vulkan hooks are in place. Without `--dlss-rr` (no Streamline) nothing changes. 
 plugin that hooks acquire / create-swapchain is DLSS-G (frame generation), which the examples do not load, and the common plugin's present
 hook runs `presentCommon()` (bookkeeping, nothing that waits).
 
-**Synchronization validation (Vulkan).** `set NOXRHI_VK_SYNC_VALIDATION=1` before starting a Debug build (validation on, the Vulkan SDK's
+**Synchronization validation (Vulkan).** (GPU crash reports, GPU-assisted validation and shader printf: "Debugging a GPU crash" below.) `set NOXRHI_VK_SYNC_VALIDATION=1` before starting a Debug build (validation on, the Vulkan SDK's
 layer installed) turns on the validation layer's synchronization validation: a missing or wrong barrier -- between NoxRHI's passes, or
 between NoxRHI's work and NRD's or Streamline's -- is reported as a validation error (`[NoxRHI][ERROR] Vulkan validation ...`, counted in
 the exit code). It is slow; it is for hunting a hazard. (It found none behind the PathTracer's NRD-mode freeze below.)
@@ -310,6 +310,29 @@ last shader when it bound the same pipeline as before. Code that records its own
 - **Clearing part of a target:** `cmd.clearColorRects(attachmentIndex, color, rects)` (`nriCmdClearColorRects`) clears rectangles of a
   colour attachment of the rendering in progress, whatever the pipeline state -- what a load-op clear does, for part of the target
   (`vkCmdClearAttachments` / `ClearRenderTargetView` with rects). NoxUI's partial redraw of its UI cache uses it.
+
+### Debugging a GPU crash (`ErrorDeviceLost`, device removed)
+
+With validation on (a Debug build), or in any build with `NOXRHI_VK_DIAGNOSTICS=1` (Vulkan) / `NOXRHI_D3D12_DRED=1` (D3D12), a lost
+device prints a **GPU crash report** to the log instead of only `vk::raii::Device::waitForFences: ErrorDeviceLost`:
+
+- **Vulkan:** a checkpoint where every debug label begins and ends -- the render graph labels each pass with its name -- on NVIDIA drivers
+  (`VK_NV_device_diagnostic_checkpoints`, plus `VK_NV_device_diagnostics_config`'s automatic checkpoints and resource tracking). The
+  report lists, per queue, the last checkpoint each pipeline stage reached and says between which passes the queue stopped. With
+  `VK_EXT_device_fault` it adds the fault's description and addresses, and for each address the buffer it lies in (or next to) by name,
+  offset and size, and says when an address is near 0 (a buffer reference that was never set). Validation messages name the pass they
+  came from (`[in: <pass>]`).
+- **D3D12:** DRED's breadcrumbs and page fault data (already there; buffers are now named for it).
+- **Buffer names:** `nriSetBufferDebugName` / `nri::Buffer::setDebugName` (free when diagnostics are off). The render graph names its
+  pooled buffers after the resource they hold this frame, and history buffers after their key.
+
+Two more checks of the Vulkan validation layer, by environment variable (Debug build, the Vulkan SDK installed):
+
+- `NOXRHI_VK_GPU_VALIDATION=1` -- GPU-assisted validation: an out-of-bounds buffer-address read or write is reported as a validation error
+  with the shader and the instruction, before it can lose the device. Slow. This finds what D3D12 forgives: there a buffer is read
+  through a bounds-checked descriptor and an out-of-range read returns 0, on Vulkan the same read faults (below).
+- `NOXRHI_VK_DEBUG_PRINTF=1` -- `printf()` in shaders (Slang compiles it to `NonSemantic.DebugPrintf`) goes to the log as
+  `Shader printf: ...`. Not together with GPU validation.
 
 ### Shader checks (`--shader-checks`): out-of-range indices reported instead of a lost device
 
