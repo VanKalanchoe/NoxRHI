@@ -17,17 +17,36 @@ if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)
 endif()
 
+if(WIN32)
+    set(_NRI_DEFAULT_D3D12 ON)
+    set(_NRI_DEFAULT_STREAMLINE ON)
+    set(_NRI_DEFAULT_NRD ON)
+else()
+    set(_NRI_DEFAULT_D3D12 OFF)
+    set(_NRI_DEFAULT_STREAMLINE OFF)
+    set(_NRI_DEFAULT_NRD OFF)
+endif()
+
+if(APPLE)
+    # macOS targets a native Metal backend (no Vulkan/MoltenVK or D3D12 libraries on macOS).
+    set(_NRI_DEFAULT_VULKAN OFF)
+else()
+    set(_NRI_DEFAULT_VULKAN ON)
+endif()
+
 option(NRI_STATIC_LIBRARY    "Build NoxRHI core as a static library instead of a shared DLL" OFF)
 option(NRI_BUILD_HPP         "Provide header-only C++20 NRIHPP target" ON)
 option(NRI_BUILD_RENDERGRAPH "Build NRIRenderGraph target on top of NRIHPP" ON)
-option(NRI_ENABLE_VULKAN     "Enable Vulkan backend" ON)
-option(NRI_ENABLE_D3D12      "Enable D3D12 backend" ON)
+option(NRI_ENABLE_VULKAN     "Enable Vulkan backend" ${_NRI_DEFAULT_VULKAN})
+option(NRI_ENABLE_D3D12      "Enable D3D12 backend" ${_NRI_DEFAULT_D3D12})
 option(NRI_ENABLE_NONE       "Enable No-GPU / Dedicated Server (None) backend" ON)
 option(NRI_ENABLE_SLANG      "Enable Slang shader compiler extension" ON)
-option(NRI_ENABLE_STREAMLINE "Enable NVIDIA Streamline (DLSS-SR / DLSS-RR) extension" ON)
-option(NRI_ENABLE_NRD        "Enable NVIDIA NRD (SIGMA / REBLUR / RELAX) denoiser extension" ON)
+option(NRI_ENABLE_STREAMLINE "Enable NVIDIA Streamline (DLSS-SR / DLSS-RR) extension" ${_NRI_DEFAULT_STREAMLINE})
+option(NRI_ENABLE_NRD        "Enable NVIDIA NRD (SIGMA / REBLUR / RELAX) denoiser extension" ${_NRI_DEFAULT_NRD})
 option(NRI_ENABLE_PCH        "Enable private precompiled header for faster NoxRHI builds" ON)
 option(NRI_BUILD_EXAMPLES    "Build standalone NoxRHI examples" ON)
+
+find_package(Threads REQUIRED)
 
 if(NRI_BUILD_RENDERGRAPH AND NOT NRI_BUILD_HPP)
     message(FATAL_ERROR "NRI_BUILD_RENDERGRAPH requires NRI_BUILD_HPP=ON")
@@ -114,6 +133,7 @@ target_include_directories(NoxRHI
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Core"
 )
+target_link_libraries(NoxRHI PRIVATE Threads::Threads)
 
 if(NRI_ENABLE_VULKAN)
     target_compile_definitions(NoxRHI PRIVATE
@@ -165,50 +185,49 @@ if(NRI_ENABLE_SLANG)
             message(FATAL_ERROR "NRI_ENABLE_SLANG: no libslang-compiler / libslang in ${NOXRHI_SLANG_DIR}/lib")
         endif()
         target_link_libraries(NoxRHI PRIVATE "${NOXRHI_SLANG_LIBRARY}")
-        set_target_properties(NoxRHI PROPERTIES BUILD_RPATH "${NOXRHI_SLANG_DIR}/lib")
+        set_target_properties(NoxRHI PROPERTIES
+            BUILD_RPATH "${NOXRHI_SLANG_DIR}/lib"
+            INSTALL_RPATH "@loader_path;${NOXRHI_SLANG_DIR}/lib"
+        )
     endif()
 endif()
 
 set(NOXRHI_HAS_STREAMLINE OFF)
-if(NRI_ENABLE_STREAMLINE AND EXISTS "${NOXRHI_STREAMLINE_DIR}/include/sl.h" AND EXISTS "${NOXRHI_STREAMLINE_DIR}/lib/x64/sl.interposer.lib")
+if(WIN32 AND NRI_ENABLE_STREAMLINE AND EXISTS "${NOXRHI_STREAMLINE_DIR}/include/sl.h" AND EXISTS "${NOXRHI_STREAMLINE_DIR}/lib/x64/sl.interposer.lib")
     set(NOXRHI_HAS_STREAMLINE ON)
     target_compile_definitions(NoxRHI PRIVATE NRI_ENABLE_STREAMLINE=1)
     target_include_directories(NoxRHI SYSTEM PRIVATE "${NOXRHI_STREAMLINE_DIR}/include")
-    if(WIN32)
-        target_link_libraries(NoxRHI PRIVATE "${NOXRHI_STREAMLINE_DIR}/lib/x64/sl.interposer.lib")
-        if(MSVC)
-            if(NRI_STATIC_LIBRARY)
-                target_link_options(NoxRHI INTERFACE "/DELAYLOAD:sl.interposer.dll")
-                target_link_libraries(NoxRHI INTERFACE delayimp)
-            else()
-                target_link_options(NoxRHI PRIVATE "/DELAYLOAD:sl.interposer.dll")
-                target_link_libraries(NoxRHI PRIVATE delayimp)
-            endif()
+    target_link_libraries(NoxRHI PRIVATE "${NOXRHI_STREAMLINE_DIR}/lib/x64/sl.interposer.lib")
+    if(MSVC)
+        if(NRI_STATIC_LIBRARY)
+            target_link_options(NoxRHI INTERFACE "/DELAYLOAD:sl.interposer.dll")
+            target_link_libraries(NoxRHI INTERFACE delayimp)
+        else()
+            target_link_options(NoxRHI PRIVATE "/DELAYLOAD:sl.interposer.dll")
+            target_link_libraries(NoxRHI PRIVATE delayimp)
         endif()
     endif()
 endif()
 
 set(NOXRHI_HAS_NRD OFF)
-if(NRI_ENABLE_NRD AND EXISTS "${NOXRHI_NRD_DIR}/Include/NRD.h" AND EXISTS "${NOXRHI_NRD_DIR}/Integration/NRDIntegration.hpp")
+if(WIN32 AND NRI_ENABLE_NRD AND EXISTS "${NOXRHI_NRD_DIR}/Include/NRD.h" AND EXISTS "${NOXRHI_NRD_DIR}/Integration/NRDIntegration.hpp")
     set(NOXRHI_HAS_NRD ON)
     target_compile_definitions(NoxRHI PRIVATE NRI_ENABLE_NRD=1)
     target_include_directories(NoxRHI SYSTEM PRIVATE
         "${NOXRHI_NRD_DIR}/Include"
         "${NOXRHI_NRD_DIR}/Integration"
     )
-    if(WIN32)
-        target_link_libraries(NoxRHI PRIVATE
-            $<$<CONFIG:Debug>:${NOXRHI_NRD_DIR}/Lib/Debug/NRD.lib>
-            $<$<NOT:$<CONFIG:Debug>>:${NOXRHI_NRD_DIR}/Lib/Release/NRD.lib>
-        )
-        if(MSVC)
-            if(NRI_STATIC_LIBRARY)
-                target_link_options(NoxRHI INTERFACE "/DELAYLOAD:NRD.dll")
-                target_link_libraries(NoxRHI INTERFACE delayimp)
-            else()
-                target_link_options(NoxRHI PRIVATE "/DELAYLOAD:NRD.dll")
-                target_link_libraries(NoxRHI PRIVATE delayimp)
-            endif()
+    target_link_libraries(NoxRHI PRIVATE
+        $<$<CONFIG:Debug>:${NOXRHI_NRD_DIR}/Lib/Debug/NRD.lib>
+        $<$<NOT:$<CONFIG:Debug>>:${NOXRHI_NRD_DIR}/Lib/Release/NRD.lib>
+    )
+    if(MSVC)
+        if(NRI_STATIC_LIBRARY)
+            target_link_options(NoxRHI INTERFACE "/DELAYLOAD:NRD.dll")
+            target_link_libraries(NoxRHI INTERFACE delayimp)
+        else()
+            target_link_options(NoxRHI PRIVATE "/DELAYLOAD:NRD.dll")
+            target_link_libraries(NoxRHI PRIVATE delayimp)
         endif()
     endif()
 endif()
@@ -251,7 +270,12 @@ endif()
 # -----------------------------------------------------------------------------
 
 if(NRI_BUILD_EXAMPLES)
-    find_package(SDL3 CONFIG REQUIRED)
+    enable_testing()
+
+    set(_NRI_HAS_GPU_BACKEND OFF)
+    if(NRI_ENABLE_VULKAN OR (WIN32 AND NRI_ENABLE_D3D12))
+        set(_NRI_HAS_GPU_BACKEND ON)
+    endif()
 
     function(noxrhi_copy_core_dll target_name)
         if(WIN32 AND NOT NRI_STATIC_LIBRARY)
@@ -262,6 +286,16 @@ if(NRI_BUILD_EXAMPLES)
             )
         endif()
     endfunction()
+
+    if(NRI_BUILD_RENDERGRAPH AND NRI_ENABLE_NONE)
+        add_executable(HeadlessNone examples/HeadlessNone/main.cpp)
+        target_link_libraries(HeadlessNone PRIVATE NoxRHI::RenderGraph)
+        noxrhi_copy_core_dll(HeadlessNone)
+        add_test(NAME HeadlessNone COMMAND HeadlessNone)
+    endif()
+
+    if(_NRI_HAS_GPU_BACKEND)
+    find_package(SDL3 CONFIG REQUIRED)
 
     function(noxrhi_copy_streamline_nrd_deps target_name)
         if(WIN32)
@@ -360,12 +394,6 @@ if(NRI_BUILD_EXAMPLES)
     add_executable(HeadlessRender examples/HeadlessRender/main.cpp)
     target_link_libraries(HeadlessRender PRIVATE NoxRHI::HPP)
     noxrhi_copy_core_dll(HeadlessRender)
-
-    if(NRI_BUILD_RENDERGRAPH)
-        add_executable(HeadlessNone examples/HeadlessNone/main.cpp)
-        target_link_libraries(HeadlessNone PRIVATE NoxRHI::RenderGraph)
-        noxrhi_copy_core_dll(HeadlessNone)
-    endif()
 
     # ShaderCompat: one Slang source on Vulkan and D3D12, every result checked (headless, no SDL).
     add_executable(ShaderCompat examples/ShaderCompat/main.cpp)
@@ -468,5 +496,8 @@ if(NRI_BUILD_EXAMPLES)
             target_link_libraries(ImGuiDemo PRIVATE NoxRHI::RenderGraph SDL3::SDL3)
             noxrhi_copy_runtime_deps(ImGuiDemo)
         endif()
+    endif()
+    else()
+        message(STATUS "NoxRHI: No GPU backend enabled (macOS Metal pending); building HeadlessNone example only.")
     endif()
 endif()
