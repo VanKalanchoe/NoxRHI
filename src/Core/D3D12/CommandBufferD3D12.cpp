@@ -115,6 +115,7 @@ namespace NRI
         m_firstTexStates.clear();
         m_localBufStates.clear();
         m_firstBufStates.clear();
+        m_deferredTransitioned.clear();
         m_pendingDiscardTextures.clear();
         m_discardSeen.clear();
         m_markInitializedTextures.clear();
@@ -849,6 +850,24 @@ namespace NRI
                 return;
             }
             const D3D12_RESOURCE_STATES beforeState = it->second;
+            // Only read so far in this list: another read state joins the first-use state (m_deferredTransitioned).
+            if (!m_deferredTransitioned.contains(&texture) && isReadOnlyTextureState(beforeState) && isReadOnlyTextureState(afterState))
+            {
+                const D3D12_RESOURCE_STATES widened = beforeState | afterState;
+                if (widened != beforeState)
+                {
+                    for (auto& [first, state] : m_firstTexStates)
+                    {
+                        if (first == &texture)
+                        {
+                            state = widened;
+                            break;
+                        }
+                    }
+                    it->second = widened;
+                }
+                return;
+            }
             afterState = combinedReadState(beforeState, afterState);
             if (beforeState != afterState && !(isComputeList && isReadOnlySubset(beforeState, afterState)))
             {
@@ -860,6 +879,7 @@ namespace NRI
                 b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 m_cmdList->ResourceBarrier(1, &b);
                 it->second = afterState;
+                m_deferredTransitioned.insert(&texture);
             }
             else if (uavBarrierIfSame && beforeState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
             {
@@ -953,12 +973,29 @@ namespace NRI
                 return;
             }
             const D3D12_RESOURCE_STATES beforeState = it->second;
-            if (beforeState != D3D12_RESOURCE_STATE_COMMON && afterState != D3D12_RESOURCE_STATE_COMMON &&
-                (beforeState & ~D3D12_RESOURCE_STATE_GENERIC_READ) == 0 &&
-                (afterState & ~D3D12_RESOURCE_STATE_GENERIC_READ) == 0)
+            const bool readsOnly = beforeState != D3D12_RESOURCE_STATE_COMMON && afterState != D3D12_RESOURCE_STATE_COMMON &&
+                                   (beforeState & ~D3D12_RESOURCE_STATE_GENERIC_READ) == 0 &&
+                                   (afterState & ~D3D12_RESOURCE_STATE_GENERIC_READ) == 0;
+            // Only read so far in this list: another read state joins the first-use state (m_deferredTransitioned).
+            if (readsOnly && !m_deferredTransitioned.contains(&buffer))
             {
-                afterState |= beforeState;
+                const D3D12_RESOURCE_STATES widened = beforeState | afterState;
+                if (widened != beforeState)
+                {
+                    for (auto& [first, state] : m_firstBufStates)
+                    {
+                        if (first == &buffer)
+                        {
+                            state = widened;
+                            break;
+                        }
+                    }
+                    it->second = widened;
+                }
+                return;
             }
+            if (readsOnly)
+                afterState |= beforeState;
             if (beforeState != afterState && afterState != D3D12_RESOURCE_STATE_COMMON)
             {
                 D3D12_RESOURCE_BARRIER b{};
@@ -969,6 +1006,7 @@ namespace NRI
                 b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 m_cmdList->ResourceBarrier(1, &b);
                 it->second = afterState;
+                m_deferredTransitioned.insert(&buffer);
             }
             else if (uavBarrierIfSame)
             {
@@ -1033,6 +1071,8 @@ namespace NRI
             }
             return;
         }
+        if (m_deferredStateTracking)
+            m_deferredTransitioned.insert(&texture); // (the mips' barriers name the tracked state: it must not widen after them)
         const uint32_t mipLevels = texture.getMipLevels();
         const uint32_t layers = std::max(texture.getArrayLayers(), 1u);
         D3D12_RESOURCE_BARRIER barriers[32];
@@ -1117,12 +1157,16 @@ namespace NRI
         }
 
         // 2. Resolve first-use texture transitions and commit each texture's final state from this chunk.
-        const bool isComputeFixup = (fixup.m_allocator.getCommandListType() == D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        // A resource this list only read (no transition recorded: m_deferredTransitioned) that already holds every read state the list
+        // needs stays as it is: no transition, on either queue. On a compute list it could not leave PIXEL_SHADER_RESOURCE anyway; on a
+        // graphics list it would take a state away from the async compute queue reading it at the same time (the render graph's pre-fork
+        // release puts such a resource in every read state both queues need).
         for (const auto& [tex, firstState] : m_firstTexStates)
         {
             const D3D12_RESOURCE_STATES globalState = tex->getCurrentState();
             const D3D12_RESOURCE_STATES finalState = m_localTexStates[tex];
-            if (globalState != firstState && !(isComputeFixup && finalState == firstState && isReadOnlySubset(globalState, firstState)))
+            const bool alreadyReadable = !m_deferredTransitioned.contains(tex) && isReadOnlySubset(globalState, firstState);
+            if (globalState != firstState && !alreadyReadable)
             {
                 ensureOpen();
                 D3D12_RESOURCE_BARRIER b{};
@@ -1148,7 +1192,7 @@ namespace NRI
                 continue;
             const D3D12_RESOURCE_STATES globalState = buf->getCurrentState();
             const D3D12_RESOURCE_STATES finalState = m_localBufStates[buf];
-            const bool canSkipReadSubset = (finalState == firstState) &&
+            const bool canSkipReadSubset = !m_deferredTransitioned.contains(buf) &&
                                            globalState != D3D12_RESOURCE_STATE_COMMON &&
                                            firstState != D3D12_RESOURCE_STATE_COMMON &&
                                            (globalState & ~D3D12_RESOURCE_STATE_GENERIC_READ) == 0 &&

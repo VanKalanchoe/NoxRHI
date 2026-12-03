@@ -191,6 +191,11 @@ namespace NRI
         std::vector<std::pair<class TextureD3D12*, D3D12_RESOURCE_STATES>> m_firstTexStates;
         std::unordered_map<BufferD3D12*, D3D12_RESOURCE_STATES> m_localBufStates;
         std::vector<std::pair<BufferD3D12*, D3D12_RESOURCE_STATES>> m_firstBufStates;
+        // The resources this list has recorded a transition (or a mip-range split) for. Until then a further read state widens the
+        // resource's first-use state instead of recording a read-to-read transition: resolveDeferredBarriers then brings it in once,
+        // or not at all when it already holds every read state this list needs -- on a compute list the only way when the resource
+        // is also being read by pixel shaders on the graphics queue (a compute list cannot transition out of PIXEL_SHADER_RESOURCE).
+        std::unordered_set<const void*> m_deferredTransitioned;
         std::vector<class TextureD3D12*> m_pendingDiscardTextures;
         std::unordered_set<class TextureD3D12*> m_discardSeen;
         std::vector<class TextureD3D12*> m_markInitializedTextures;

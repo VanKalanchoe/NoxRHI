@@ -917,12 +917,23 @@ namespace nri
             for (const AsyncBlock& block : m_AsyncBlocks)
             {
                 std::vector<uint8_t> blockUse(textureCount + m_Buffers.size(), 0);
+                // What the block needs of each resource: the state of its first access (where its command lists start with it) and
+                // every read state together (a resource it only reads, in more than one way: a copy source and a shader resource).
+                std::vector<ResourceState> blockFirst(textureCount + m_Buffers.size());
+                std::vector<ResourceState> blockReads(textureCount + m_Buffers.size());
                 for (uint32_t position = block.First; position < block.End; ++position)
                 {
                     for (const ResourceAccess& access : m_Passes[m_ExecutedScratch[position]].Accesses)
                     {
                         const uint32_t key = access.IsTexture ? access.Resource : static_cast<uint32_t>(textureCount) + access.Resource;
+                        if (blockUse[key] == 0)
+                            blockFirst[key] = access.State;
                         blockUse[key] |= access.IsWrite ? 2u : 1u;
+                        if (!access.IsWrite)
+                        {
+                            blockReads[key].access |= access.State.access;
+                            blockReads[key].stages |= access.State.stages;
+                        }
                     }
                 }
                 std::vector<uint8_t> concurrentGfxRead(textureCount + m_Buffers.size(), 0);
@@ -952,9 +963,19 @@ namespace nri
                     if (blockUse[key] == 0)
                         continue;
                     const bool writtenByAsync = (blockUse[key] & 2u) != 0;
-                    const ResourceState target = writtenByAsync
-                        ? ResourceState{ AccessBits::ShaderWrite, StageBits::Compute }
-                        : ResourceState{ AccessBits::ShaderRead, concurrentGfxRead[key] ? (StageBits::Fragment | StageBits::Compute) : StageBits::Compute };
+                    // Written: the state its first access needs (a copy destination, a storage write, or the read before the write);
+                    // the compute lists move it on from there. Only read: all the block's read states at once, plus the pixel shader
+                    // state when graphics passes read it meanwhile -- one combined read state that both queues read in and neither has
+                    // to leave. (It was the shader read state alone: the DDGI atlas the block also copies from then needed COPY_SOURCE,
+                    // and the compute list's fixup transitioned it out of PIXEL_SHADER_RESOURCE -- invalid on a compute list, the DX12
+                    // crash at CommandList Close with the Low preset.)
+                    ResourceState target = writtenByAsync ? blockFirst[key] : blockReads[key];
+                    target.access &= ComputeQueueAccess;
+                    target.stages &= ComputeQueueStages;
+                    if (target.access == AccessBits::None)
+                        target = writtenByAsync ? ResourceState{ AccessBits::ShaderWrite, StageBits::Compute } : ResourceState{ AccessBits::ShaderRead, StageBits::Compute };
+                    if (!writtenByAsync && concurrentGfxRead[key])
+                        target.stages |= StageBits::Fragment;
                     if (key < textureCount)
                         m_TextureBarriers.push_back({ m_Textures[key].Texture, {}, target });
                     else
