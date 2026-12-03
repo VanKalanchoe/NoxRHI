@@ -8,6 +8,7 @@
 namespace NRI
 {
     class DeviceVK;
+    class TextureVK;
     class Buffer; // Forward declaration
 
     class DescriptorHeapVK final : public DescriptorHeap
@@ -75,6 +76,8 @@ namespace NRI
         uint32_t m_allocatedBufferCount = 0;
         uint32_t m_allocatedImageCount = 0;
         std::vector<uint32_t> m_freeImageSlots;
+        // The texture holding each image slot (registerTexture; null: free, or a storage mip view): unregisterTexture tells it.
+        std::vector<TextureVK*> m_imageSlotOwners;
         std::vector<uint32_t> m_freeBufferSlots;
         uint32_t m_maxBufferDescriptors = 0;
         uint32_t m_maxImageDescriptors = 0;

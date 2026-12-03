@@ -28,6 +28,14 @@ namespace NRI
         [[nodiscard]] uint32_t getDepth() const override { return m_desc.depth; }
         [[nodiscard]] TextureUsage getUsage() const override { return m_desc.usage; }
         void setDescriptorIndexSlot(uint32_t index) { m_imageResource.descriptorIndexSlot = index; }
+        // The heap freed this texture's slot (DescriptorHeap::unregisterTexture called with it): the texture no longer holds one, so its
+        // destruction -- deferred past the frames in flight -- does not free that slot a second time after another texture took it.
+        void forgetDescriptorSlot()
+        {
+            m_imageResource.descriptorIndexSlot = ~0u;
+            m_boundHeap = nullptr;
+            m_heapAlive.reset();
+        }
         void setDescriptorHeap(DescriptorHeap* heap, std::weak_ptr<bool> heapAlive = {})
         {
             m_boundHeap = heap;

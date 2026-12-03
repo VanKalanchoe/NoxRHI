@@ -185,6 +185,9 @@ namespace NRI
             }
             vkTex->setDescriptorIndexSlot(slot);
             vkTex->setDescriptorHeap(this, m_aliveFlag);
+            if (slot >= m_imageSlotOwners.size())
+                m_imageSlotOwners.resize(slot + 1, nullptr);
+            m_imageSlotOwners[slot] = vkTex;
         }
         
         TextureUsage activeUsage = (usageOverride != TextureUsage::Default) ? usageOverride : vkTex->getUsage();
@@ -236,6 +239,8 @@ namespace NRI
         {
             slot = m_allocatedImageCount++;
         }
+        if (slot < m_imageSlotOwners.size())
+            m_imageSlotOwners[slot] = nullptr; // (a mip view: its owner unregisters the slot itself)
 
         // Configure the image view to target specifically this mip level
         vk::ImageViewCreateInfo viewInfo = vkTex->getNativeViewInfo();
@@ -273,6 +278,16 @@ namespace NRI
         if (std::find(m_freeImageSlots.begin(), m_freeImageSlots.end(), slot) != m_freeImageSlots.end())
         {
             return;
+        }
+
+        // The texture that held it forgets it: freed by hand (a renderer replacing its final image), the texture's own destruction --
+        // deferred past the frames in flight -- would free it again later, after a new texture took it, and the next registration
+        // would overwrite that texture's descriptor (NoxRuntime showed the motion vectors instead of the picture).
+        if (slot < m_imageSlotOwners.size() && m_imageSlotOwners[slot])
+        {
+            TextureVK* owner = m_imageSlotOwners[slot];
+            m_imageSlotOwners[slot] = nullptr;
+            owner->forgetDescriptorSlot();
         }
 
         // 4. Push this index slot back into the recycling bin so another texture can grab it
