@@ -95,6 +95,51 @@ namespace NRI
         return m_nextBufferSlot++;
     }
 
+    namespace
+    {
+        void writeTextureSlot(DescriptorHeapMTL::ResourceHeapLayout* layout, uint32_t slot, TextureMTL& texMtl, MTL::Texture* nativeTex, MTL::Texture* storageView)
+        {
+            const MTL::ResourceID id = nativeTex->gpuResourceID();
+            const MTL::ResourceID rwId = storageView ? storageView->gpuResourceID() : id;
+            const MTL::TextureType type = nativeTex->textureType();
+
+            if (type == MTL::TextureTypeCube || type == MTL::TextureTypeCubeArray)
+            {
+                layout->texturesCube[slot] = id;
+                layout->textures2DArray[slot] = rwId;
+                layout->rwTextures2DArray[slot] = rwId;
+                layout->rwTextures2DArrayFloat[slot] = rwId;
+            }
+            else if (type == MTL::TextureType2DArray)
+            {
+                layout->textures2DArray[slot] = id;
+                layout->rwTextures2DArray[slot] = rwId;
+                layout->rwTextures2DArrayFloat[slot] = rwId;
+            }
+            else if (type == MTL::TextureType3D)
+            {
+                layout->textures3D[slot] = id;
+                layout->rwTextures3D[slot] = rwId;
+            }
+            else
+            {
+                layout->textures[slot] = id;
+                layout->texturesFloat[slot] = id;
+                layout->texturesFloat2[slot] = id;
+                layout->texturesUint2[slot] = id;
+                layout->texturesUint4[slot] = id;
+                layout->texturesInt4[slot] = id;
+                layout->rwTextures[slot] = rwId;
+                layout->rwTexturesInt[slot] = rwId;
+                layout->rwTexturesFloat[slot] = rwId;
+                layout->rwTexturesFloat2[slot] = rwId;
+                layout->rwTexturesUint2[slot] = rwId;
+                layout->rwTexturesUint4[slot] = rwId;
+            }
+            (void)texMtl;
+        }
+    }
+
     void DescriptorHeapMTL::registerTexture(Texture& texture, TextureUsage /*usageOverride*/)
     {
         if (m_type != DescriptorHeapType::Resource)
@@ -107,11 +152,10 @@ namespace NRI
             slot = allocateTextureSlot();
             texMtl.setDescriptorSlot(slot);
         }
-        const MTL::ResourceID id = texMtl.getNativeTexture()->gpuResourceID();
+        MTL::Texture* nativeTex = texMtl.getNativeTexture();
+        MTL::Texture* storageView = texMtl.isCubeMap() ? texMtl.getStorageMipView(0) : nativeTex;
         auto* layout = static_cast<ResourceHeapLayout*>(m_buffer->contents());
-        layout->textures[slot] = id;
-        layout->rwTextures[slot] = id;
-        layout->rwTexturesInt[slot] = id;
+        writeTextureSlot(layout, slot, texMtl, nativeTex, storageView);
     }
 
     uint32_t DescriptorHeapMTL::registerStorageTextureMip(Texture& texture, uint32_t mipLevel)
@@ -119,14 +163,11 @@ namespace NRI
         if (m_type != DescriptorHeapType::Resource)
             return 0;
         auto& texMtl = static_cast<TextureMTL&>(texture);
-        MTL::Texture* view = texMtl.getMipView(mipLevel);
+        MTL::Texture* view = texMtl.getStorageMipView(mipLevel);
         std::lock_guard lock(m_mutex);
         const uint32_t slot = allocateTextureSlot();
-        const MTL::ResourceID id = view->gpuResourceID();
         auto* layout = static_cast<ResourceHeapLayout*>(m_buffer->contents());
-        layout->textures[slot] = id;
-        layout->rwTextures[slot] = id;
-        layout->rwTexturesInt[slot] = id;
+        writeTextureSlot(layout, slot, texMtl, view, view);
         return slot;
     }
 
@@ -136,9 +177,25 @@ namespace NRI
             return;
         std::lock_guard lock(m_mutex);
         auto* layout = static_cast<ResourceHeapLayout*>(m_buffer->contents());
-        layout->textures[slot] = MTL::ResourceID{ 0 };
-        layout->rwTextures[slot] = MTL::ResourceID{ 0 };
-        layout->rwTexturesInt[slot] = MTL::ResourceID{ 0 };
+        const MTL::ResourceID zero{ 0 };
+        layout->textures[slot] = zero;
+        layout->rwTextures[slot] = zero;
+        layout->rwTexturesInt[slot] = zero;
+        layout->texturesCube[slot] = zero;
+        layout->textures2DArray[slot] = zero;
+        layout->textures3D[slot] = zero;
+        layout->texturesFloat[slot] = zero;
+        layout->texturesFloat2[slot] = zero;
+        layout->texturesUint2[slot] = zero;
+        layout->texturesUint4[slot] = zero;
+        layout->texturesInt4[slot] = zero;
+        layout->rwTexturesFloat[slot] = zero;
+        layout->rwTexturesFloat2[slot] = zero;
+        layout->rwTexturesUint2[slot] = zero;
+        layout->rwTexturesUint4[slot] = zero;
+        layout->rwTextures2DArray[slot] = zero;
+        layout->rwTextures2DArrayFloat[slot] = zero;
+        layout->rwTextures3D[slot] = zero;
         m_freeTextureSlots.push_back(slot);
     }
 

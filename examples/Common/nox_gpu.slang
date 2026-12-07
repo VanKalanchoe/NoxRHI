@@ -38,6 +38,22 @@ struct NoxMetalResourceHeap
     RWTexture2D<float4> rwTextures[4096];
     RWTexture2D<int> rwTexturesInt[4096];
     RaytracingAccelerationStructure tlases[64];
+    // Extended bindless texture views (must match DescriptorHeapMTL::ResourceHeapLayout):
+    TextureCube<float4> texturesCube[4096];
+    Texture2DArray<float4> textures2DArray[4096];
+    Texture3D<float4> textures3D[4096];
+    Texture2D<float> texturesFloat[4096];
+    Texture2D<float2> texturesFloat2[4096];
+    Texture2D<uint2> texturesUint2[4096];
+    Texture2D<uint4> texturesUint4[4096];
+    Texture2D<int4> texturesInt4[4096];
+    RWTexture2D<float> rwTexturesFloat[4096];
+    RWTexture2D<float2> rwTexturesFloat2[4096];
+    RWTexture2D<uint2> rwTexturesUint2[4096];
+    RWTexture2D<uint4> rwTexturesUint4[4096];
+    RWTexture2DArray<float4> rwTextures2DArray[4096];
+    RWTexture2DArray<float> rwTextures2DArrayFloat[4096];
+    RWTexture3D<float4> rwTextures3D[4096];
 };
 
 struct NoxMetalSamplerHeap
@@ -217,10 +233,42 @@ float4 SampleNonUniform(uint slot, SamplerState samplerState, float2 uv)
 // (DescriptorHeap::getImageHeapIndexOffset, added on the host); storage slots come from registerStorageTextureMip.
 #ifdef NOX_METAL
 Texture2D Tex2D(uint slot) { return g_NoxResourceHeap.textures[slot]; }
+Texture2D<float> Tex2DFloat(uint slot) { return g_NoxResourceHeap.texturesFloat[slot]; }
+Texture2D<float2> Tex2DFloat2(uint slot) { return g_NoxResourceHeap.texturesFloat2[slot]; }
+Texture2D<uint2> Tex2DUint2(uint slot) { return g_NoxResourceHeap.texturesUint2[slot]; }
+Texture2D<uint4> Tex2DUint4(uint slot) { return g_NoxResourceHeap.texturesUint4[slot]; }
+Texture2D<int4> Tex2DInt4(uint slot) { return g_NoxResourceHeap.texturesInt4[slot]; }
+TextureCube TexCube(uint slot) { return g_NoxResourceHeap.texturesCube[slot]; }
+Texture2DArray Tex2DArray(uint slot) { return g_NoxResourceHeap.textures2DArray[slot]; }
+Texture3D Tex3D(uint slot) { return g_NoxResourceHeap.textures3D[slot]; }
 RWTexture2D<float4> RWTex2D(uint slot) { return g_NoxResourceHeap.rwTextures[slot]; }
+RWTexture2D<int> RWTex2DInt(uint slot) { return g_NoxResourceHeap.rwTexturesInt[slot]; }
+RWTexture2D<float> RWTex2DFloat(uint slot) { return g_NoxResourceHeap.rwTexturesFloat[slot]; }
+RWTexture2D<float2> RWTex2DFloat2(uint slot) { return g_NoxResourceHeap.rwTexturesFloat2[slot]; }
+RWTexture2D<uint2> RWTex2DUint2(uint slot) { return g_NoxResourceHeap.rwTexturesUint2[slot]; }
+RWTexture2D<uint4> RWTex2DUint4(uint slot) { return g_NoxResourceHeap.rwTexturesUint4[slot]; }
+RWTexture2DArray<float4> RWTex2DArray(uint slot) { return g_NoxResourceHeap.rwTextures2DArray[slot]; }
+RWTexture2DArray<float> RWTex2DArrayFloat(uint slot) { return g_NoxResourceHeap.rwTextures2DArrayFloat[slot]; }
+RWTexture3D<float4> RWTex3D(uint slot) { return g_NoxResourceHeap.rwTextures3D[slot]; }
 SamplerState Sampler(uint slot) { return g_NoxSamplerHeap.samplers[slot]; }
 #else
 Texture2D Tex2D(uint slot) { return Texture2D.Handle(uint2(slot, 0)); }
+Texture2D<float> Tex2DFloat(uint slot) { return Texture2D<float>.Handle(uint2(slot, 0)); }
+Texture2D<float2> Tex2DFloat2(uint slot) { return Texture2D<float2>.Handle(uint2(slot, 0)); }
+Texture2D<uint2> Tex2DUint2(uint slot) { return Texture2D<uint2>.Handle(uint2(slot, 0)); }
+Texture2D<uint4> Tex2DUint4(uint slot) { return Texture2D<uint4>.Handle(uint2(slot, 0)); }
+Texture2D<int4> Tex2DInt4(uint slot) { return Texture2D<int4>.Handle(uint2(slot, 0)); }
+TextureCube TexCube(uint slot) { return TextureCube.Handle(uint2(slot, 0)); }
+Texture2DArray Tex2DArray(uint slot) { return Texture2DArray.Handle(uint2(slot, 0)); }
+Texture3D Tex3D(uint slot) { return Texture3D.Handle(uint2(slot, 0)); }
 RWTexture2D<float4> RWTex2D(uint slot) { return RWTexture2D<float4>.Handle(uint2(slot, 0)); }
+RWTexture2D<int> RWTex2DInt(uint slot) { return RWTexture2D<int>.Handle(uint2(slot, 0)); }
+RWTexture2D<float> RWTex2DFloat(uint slot) { return RWTexture2D<float>.Handle(uint2(slot, 0)); }
+RWTexture2D<float2> RWTex2DFloat2(uint slot) { return RWTexture2D<float2>.Handle(uint2(slot, 0)); }
+RWTexture2D<uint2> RWTex2DUint2(uint slot) { return RWTexture2D<uint2>.Handle(uint2(slot, 0)); }
+RWTexture2D<uint4> RWTex2DUint4(uint slot) { return RWTexture2D<uint4>.Handle(uint2(slot, 0)); }
+RWTexture2DArray<float4> RWTex2DArray(uint slot) { return RWTexture2DArray<float4>.Handle(uint2(slot, 0)); }
+RWTexture2DArray<float> RWTex2DArrayFloat(uint slot) { return RWTexture2DArray<float>.Handle(uint2(slot, 0)); }
+RWTexture3D<float4> RWTex3D(uint slot) { return RWTexture3D<float4>.Handle(uint2(slot, 0)); }
 SamplerState Sampler(uint slot) { return SamplerState.Handle(uint2(slot, 0)); }
 #endif

@@ -18,12 +18,29 @@ namespace NRI
         static constexpr uint32_t kMaxTlases = 64;
         static constexpr uint32_t kMaxSamplers = 256;
 
+        // First 4 fields MUST remain in this exact order/size for shaders that only declare the core 4-field layout.
         struct ResourceHeapLayout
         {
-            MTL::ResourceID textures[kMaxTextures];
-            MTL::ResourceID rwTextures[kMaxTextures];
-            MTL::ResourceID rwTexturesInt[kMaxTextures];
-            MTL::ResourceID tlases[kMaxTlases];
+            MTL::ResourceID textures[kMaxTextures];           // Texture2D<float4>
+            MTL::ResourceID rwTextures[kMaxTextures];         // RWTexture2D<float4>
+            MTL::ResourceID rwTexturesInt[kMaxTextures];      // RWTexture2D<int>
+            MTL::ResourceID tlases[kMaxTlases];               // RaytracingAccelerationStructure
+            // Extended bindless texture views:
+            MTL::ResourceID texturesCube[kMaxTextures];       // TextureCube<float4>
+            MTL::ResourceID textures2DArray[kMaxTextures];    // Texture2DArray<float4>
+            MTL::ResourceID textures3D[kMaxTextures];         // Texture3D<float4>
+            MTL::ResourceID texturesFloat[kMaxTextures];      // Texture2D<float>
+            MTL::ResourceID texturesFloat2[kMaxTextures];     // Texture2D<float2>
+            MTL::ResourceID texturesUint2[kMaxTextures];      // Texture2D<uint2>
+            MTL::ResourceID texturesUint4[kMaxTextures];      // Texture2D<uint4>
+            MTL::ResourceID texturesInt4[kMaxTextures];       // Texture2D<int4>
+            MTL::ResourceID rwTexturesFloat[kMaxTextures];    // RWTexture2D<float>
+            MTL::ResourceID rwTexturesFloat2[kMaxTextures];   // RWTexture2D<float2>
+            MTL::ResourceID rwTexturesUint2[kMaxTextures];    // RWTexture2D<uint2>
+            MTL::ResourceID rwTexturesUint4[kMaxTextures];    // RWTexture2D<uint4>
+            MTL::ResourceID rwTextures2DArray[kMaxTextures];  // RWTexture2DArray<float4> (includes cubemap 2DArray views)
+            MTL::ResourceID rwTextures2DArrayFloat[kMaxTextures]; // RWTexture2DArray<float>
+            MTL::ResourceID rwTextures3D[kMaxTextures];       // RWTexture3D<float4>
         };
 
         struct SamplerHeapLayout

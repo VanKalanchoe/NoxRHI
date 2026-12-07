@@ -610,6 +610,91 @@ namespace
             }
         }
 
+        std::vector<uint32_t> RunExtendedTextures(nri::Pipeline& writePipe, nri::Pipeline& readPipe)
+        {
+            nri::Texture cube = m_Device.createTexture({ .width = 4, .height = 4, .arrayLayers = 6, .isCubeMap = true, .mipLevels = 1,
+                                                         .usage = NRI_TEXTURE_USAGE_STORAGE, .format = NRI_FORMAT_RGBA8 });
+            nri::Texture vol = m_Device.createTexture({ .width = 4, .height = 4, .mipLevels = 1,
+                                                        .usage = NRI_TEXTURE_USAGE_STORAGE, .format = NRI_FORMAT_R16G16B16A16_SFLOAT, .depth = 4 });
+            nri::Texture u2Tex = m_Device.createTexture({ .width = 4, .height = 4, .mipLevels = 1,
+                                                          .usage = NRI_TEXTURE_USAGE_STORAGE, .format = NRI_FORMAT_R32G32_UINT });
+            nri::Texture fTex = m_Device.createTexture({ .width = 4, .height = 4, .mipLevels = 1,
+                                                         .usage = NRI_TEXTURE_USAGE_STORAGE, .format = NRI_FORMAT_R16_SFLOAT });
+
+            m_Resources.registerTexture(cube, NRI_TEXTURE_USAGE_SHADER_RESOURCE);
+            m_Resources.registerTexture(vol, NRI_TEXTURE_USAGE_SHADER_RESOURCE);
+            m_Resources.registerTexture(u2Tex, NRI_TEXTURE_USAGE_SHADER_RESOURCE);
+            m_Resources.registerTexture(fTex, NRI_TEXTURE_USAGE_SHADER_RESOURCE);
+
+            const uint32_t imgOffset = m_Resources.getImageHeapIndexOffset();
+            const uint32_t cubeRead = imgOffset + cube.getDescriptorSlot();
+            const uint32_t volRead = imgOffset + vol.getDescriptorSlot();
+            const uint32_t u2Read = imgOffset + u2Tex.getDescriptorSlot();
+            const uint32_t fRead = imgOffset + fTex.getDescriptorSlot();
+
+            const uint32_t cubeWrite = m_Resources.registerStorageTextureMip(cube, 0);
+            const uint32_t volWrite = m_Resources.registerStorageTextureMip(vol, 0);
+            const uint32_t u2Write = m_Resources.registerStorageTextureMip(u2Tex, 0);
+            const uint32_t fWrite = m_Resources.registerStorageTextureMip(fTex, 0);
+
+            nri::CommandBuffer& cmd = m_Cmd;
+            cmd.begin(0, true);
+            cmd.copyBuffer(m_Zeros, m_Out, nri::BufferCopyRegion{ 0, 0, 7 * 4 });
+            const nri::ResourceState initState{ NRI_ACCESS_NONE, NRI_STAGE_NONE };
+            const nri::ResourceState rwState{ NRI_ACCESS_SHADER_WRITE, NRI_STAGE_COMPUTE };
+            const nri::ResourceState roState{ NRI_ACCESS_SHADER_READ, NRI_STAGE_COMPUTE };
+            const nri::TextureBarrierDesc toWrite[4] = {
+                { cube.handle(), initState, rwState }, { vol.handle(), initState, rwState },
+                { u2Tex.handle(), initState, rwState }, { fTex.handle(), initState, rwState }
+            };
+            cmd.resourceBarriers(toWrite, {});
+            cmd.bindDescriptorHeaps(&m_Resources, &m_Samplers);
+            cmd.bindPipeline(NRI_PIPELINE_BIND_POINT_COMPUTE, writePipe);
+            Push wPush = m_BasePush;
+            wPush.uparams[0] = cubeWrite;
+            wPush.uparams[1] = volWrite;
+            wPush.uparams[2] = u2Write;
+            wPush.uparams[3] = fWrite;
+            cmd.pushData(&wPush, sizeof(wPush));
+            cmd.dispatch(1, 1, 1);
+
+            const nri::TextureBarrierDesc toRead[4] = {
+                { cube.handle(), rwState, roState }, { vol.handle(), rwState, roState },
+                { u2Tex.handle(), rwState, roState }, { fTex.handle(), rwState, roState }
+            };
+            cmd.resourceBarriers(toRead, {});
+            cmd.bindPipeline(NRI_PIPELINE_BIND_POINT_COMPUTE, readPipe);
+            Push rPush = m_BasePush;
+            rPush.uparams[0] = cubeRead;
+            rPush.uparams[1] = volRead;
+            rPush.uparams[2] = u2Read;
+            rPush.uparams[3] = fRead;
+            cmd.pushData(&rPush, sizeof(rPush));
+            cmd.dispatch(1, 1, 1);
+
+            const nri::BufferBarrierDesc outBarrier[1] = { { m_Out.handle(), { NRI_ACCESS_SHADER_WRITE, NRI_STAGE_COMPUTE }, { NRI_ACCESS_TRANSFER_READ, NRI_STAGE_TRANSFER } } };
+            cmd.resourceBarriers({}, outBarrier);
+            cmd.copyBuffer(m_Out, m_Readback, nri::BufferCopyRegion{ 0, 0, 7 * 4 });
+            cmd.end(0);
+            m_Device.submitAndWait(cmd, 0);
+
+            std::vector<uint32_t> out(7);
+            std::memcpy(out.data(), m_Readback.map(0, 7 * 4), 7 * 4);
+            m_Readback.unmap();
+            if (m_Api != NRI_GRAPHICS_API_VULKAN)
+            {
+                m_Resources.unregisterTexture(cube.getDescriptorSlot());
+                m_Resources.unregisterTexture(vol.getDescriptorSlot());
+                m_Resources.unregisterTexture(u2Tex.getDescriptorSlot());
+                m_Resources.unregisterTexture(fTex.getDescriptorSlot());
+                m_Resources.unregisterTexture(cubeWrite);
+                m_Resources.unregisterTexture(volWrite);
+                m_Resources.unregisterTexture(u2Write);
+                m_Resources.unregisterTexture(fWrite);
+            }
+            return out;
+        }
+
         // Renders one shape into the 64 x 64 target (multisampled and resolved when samples > 1) and returns its texels (RGBA8 words).
         std::vector<uint32_t> RunGfx(nri::Pipeline& pipeline, const GfxOptions& o)
         {
@@ -1222,6 +1307,50 @@ namespace
                 for (uint32_t x = 0; x < kStorageSize; ++x)
                     want[y * kStorageSize + x] = (x * 4) | ((y * 4) << 8) | (((x ^ y) & 0xFF) << 16) | (255u << 24);
             return Compare(image, want, "texel");
+        } });
+
+        tests.push_back({ "csExtendedTextures", "Cubemap (RWTexture2DArray -> TextureCube), Texture3D, uint2, float", false, false, [](Suite& s, nri::Pipeline& p)
+        {
+            std::string err;
+            nri::Pipeline* writePipe = s.GetPipeline("csExtendedTexturesWrite", err);
+            if (!writePipe)
+                return Result{ Status::Fail, "write pipeline: " + err, {} };
+            const std::vector<uint32_t> got = s.RunExtendedTextures(*writePipe, p);
+            Result r;
+            r.raw = got;
+            const float facePosX = AsFloat(got[0]);
+            const float faceNegZ = AsFloat(got[1]);
+            const float volR = AsFloat(got[2]);
+            const float volB = AsFloat(got[3]);
+            const uint32_t u2x = got[4];
+            const uint32_t u2y = got[5];
+            const float f1 = AsFloat(got[6]);
+            if (!Near(facePosX, 1.0f / 8.0f, 1e-2f, 0.0f) || !Near(faceNegZ, 6.0f / 8.0f, 1e-2f, 0.0f))
+            {
+                r.status = Status::Fail;
+                r.detail = "TexCube(+X/-Z) = " + std::to_string(facePosX) + ", " + std::to_string(faceNegZ) + " (expected 0.125, 0.75)";
+                return r;
+            }
+            if (!Near(volR, 0.75f, 1e-3f, 0.0f) || !Near(volB, 0.75f, 1e-3f, 0.0f))
+            {
+                r.status = Status::Fail;
+                r.detail = "Tex3D(z=2) = " + std::to_string(volR) + ", " + std::to_string(volB) + " (expected 0.75, 0.75)";
+                return r;
+            }
+            if (u2x != 0xCAFE0006u || u2y != 0x12340009u)
+            {
+                r.status = Status::Fail;
+                r.detail = "Tex2DUint2(2,1) = " + Hex(u2x) + ", " + Hex(u2y) + " (expected 0xcafe0006, 0x12340009)";
+                return r;
+            }
+            if (!Near(f1, 0.75f, 1e-3f, 0.0f))
+            {
+                r.status = Status::Fail;
+                r.detail = "Tex2DFloat(3,2) = " + std::to_string(f1) + " (expected 0.75)";
+                return r;
+            }
+            r.status = Status::Pass;
+            return r;
         } });
 
         tests.push_back({ "csRayQuery", "inline ray tracing (RayQuery) against a TLAS", true, false, [](Suite& s, nri::Pipeline& p)

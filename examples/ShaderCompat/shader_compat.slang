@@ -345,6 +345,51 @@ void csStorageTexture(uint3 id : SV_DispatchThreadID, uniform Push pc)
     output[id.xy] = float4(float(id.x * 4) / 255.0, float(id.y * 4) / 255.0, float((id.x ^ id.y) & 0xFF) / 255.0, 1.0);
 }
 
+// --- 12b. extended bindless texture types: Cubemap (RWTexture2DArray -> TextureCube), Texture3D, R32G32_UINT, R16_SFLOAT -----------------
+
+[shader("compute")]
+[numthreads(4, 4, 1)]
+void csExtendedTexturesWrite(uint3 id : SV_DispatchThreadID, uniform Push pc)
+{
+    if (any(id.xy >= uint2(4, 4)))
+        return;
+    // uparams: x = cubeStorageSlot, y = tex3DStorageSlot, z = uint2StorageSlot, w = floatStorageSlot
+    RWTexture2DArray<float4> cubeOut = RWTex2DArray(pc.uparams.x);
+    for (uint face = 0; face < 6; ++face)
+        cubeOut[uint3(id.xy, face)] = float4(float(face + 1) / 8.0, 0.25, 0.5, 1.0);
+
+    RWTexture3D<float4> volOut = RWTex3D(pc.uparams.y);
+    for (uint z = 0; z < 4; ++z)
+        volOut[uint3(id.xy, z)] = float4(float(z + 1) * 0.25, 0.5, 0.75, 1.0);
+
+    RWTexture2D<uint2> u2Out = RWTex2DUint2(pc.uparams.z);
+    u2Out[id.xy] = uint2(0xCAFE0000u | (id.y * 4u + id.x), 0x12340000u | (id.x * 4u + id.y));
+
+    RWTexture2D<float> fOut = RWTex2DFloat(pc.uparams.w);
+    fOut[id.xy] = 0.75;
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void csExtendedTextures(uniform Push pc)
+{
+    // uparams: x = cubeSlot, y = tex3DSlot, z = uint2Slot, w = floatSlot
+    SamplerState pt = Sampler(pc.pointSampler);
+    const float4 facePosX = TexCube(pc.uparams.x).SampleLevel(pt, float3(1.0, 0.0, 0.0), 0.0);
+    const float4 faceNegZ = TexCube(pc.uparams.x).SampleLevel(pt, float3(0.0, 0.0, -1.0), 0.0);
+    const float4 volSlice2 = Tex3D(pc.uparams.y).SampleLevel(pt, float3(0.5, 0.5, 2.5 / 4.0), 0.0);
+    const uint2 u2 = Tex2DUint2(pc.uparams.z).Load(int3(2, 1, 0));
+    const float f1 = Tex2DFloat(pc.uparams.w).Load(int3(3, 2, 0));
+
+    StoreOutFloat(pc, 0, facePosX.r);
+    StoreOutFloat(pc, 1, faceNegZ.r);
+    StoreOutFloat(pc, 2, volSlice2.r);
+    StoreOutFloat(pc, 3, volSlice2.b);
+    StoreOut(pc, 4, u2.x);
+    StoreOut(pc, 5, u2.y);
+    StoreOutFloat(pc, 6, f1);
+}
+
 // --- 13. ray query (needs ray tracing: the acceleration structure from its address on Vulkan, from a descriptor on D3D12) ----------------
 
 [shader("compute")]

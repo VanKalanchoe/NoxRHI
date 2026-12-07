@@ -35,14 +35,18 @@ namespace NRI
 
         MTL::Texture* getNativeTexture() const { return m_texture.get(); }
         MTL::Texture* getMipView(uint32_t mipLevel);
+        MTL::Texture* getStorageMipView(uint32_t mipLevel);
         MTL::PixelFormat getPixelFormat() const { return m_pixelFormat; }
         ImageFormat getImageFormat() const { return m_format; }
         uint32_t getSampleCount() const { return m_sampleCount; }
+        uint32_t getSliceCount() const;
+        bool isCubeMap() const { return m_isCubeMap; }
 
     private:
         DeviceMTL& m_device;
         NS::SharedPtr<MTL::Texture> m_texture;
         std::unordered_map<uint32_t, NS::SharedPtr<MTL::Texture>> m_mipViews;
+        std::unordered_map<uint32_t, NS::SharedPtr<MTL::Texture>> m_storageMipViews;
         uint32_t m_width = 0;
         uint32_t m_height = 0;
         uint32_t m_depth = 1;

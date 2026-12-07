@@ -51,8 +51,17 @@ namespace NRI
         }
         else if (m_isCubeMap)
         {
-            td->setTextureType(m_arrayLayers > 1 ? MTL::TextureTypeCubeArray : MTL::TextureTypeCube);
-            td->setArrayLength(m_arrayLayers);
+            const uint32_t cubeCount = getSliceCount() / 6;
+            if (cubeCount > 1)
+            {
+                td->setTextureType(MTL::TextureTypeCubeArray);
+                td->setArrayLength(cubeCount);
+            }
+            else
+            {
+                td->setTextureType(MTL::TextureTypeCube);
+                td->setArrayLength(1);
+            }
         }
         else if (m_arrayLayers > 1)
         {
@@ -77,7 +86,7 @@ namespace NRI
             mtlUsage |= MTL::TextureUsageRenderTarget;
         if (m_format == ImageFormat::R32SINT && m_sampleCount == 1)
             mtlUsage |= MTL::TextureUsageShaderAtomic;
-        if (m_mipLevels > 1)
+        if (m_mipLevels > 1 || m_isCubeMap)
             mtlUsage |= MTL::TextureUsagePixelFormatView;
 
         td->setUsage(mtlUsage);
@@ -100,9 +109,16 @@ namespace NRI
 
         auto tex = std::move(m_texture);
         auto views = std::move(m_mipViews);
+        auto storageViews = std::move(m_storageMipViews);
         DeviceMTL* dev = &m_device;
-        dev->enqueueDeferredDeletion([dev, tex = std::move(tex), views = std::move(views)]() mutable
+        dev->enqueueDeferredDeletion([dev, tex = std::move(tex), views = std::move(views), storageViews = std::move(storageViews)]() mutable
         {
+            for (auto& [_, view] : storageViews)
+            {
+                if (view)
+                    dev->removeResidentAllocation(view.get());
+            }
+            storageViews.clear();
             for (auto& [_, view] : views)
             {
                 if (view)
@@ -112,6 +128,15 @@ namespace NRI
             dev->removeResidentAllocation(tex.get());
             tex.reset();
         });
+    }
+
+    uint32_t TextureMTL::getSliceCount() const
+    {
+        if (m_depth > 1)
+            return 1;
+        if (m_isCubeMap)
+            return (m_arrayLayers >= 6 && (m_arrayLayers % 6) == 0) ? m_arrayLayers : (m_arrayLayers * 6);
+        return m_arrayLayers;
     }
 
     MTL::Texture* TextureMTL::getMipView(uint32_t mipLevel)
@@ -125,13 +150,36 @@ namespace NRI
             m_pixelFormat,
             m_texture->textureType(),
             NS::Range::Make(mipLevel, 1),
-            NS::Range::Make(0, m_isCubeMap ? m_arrayLayers * 6 : m_arrayLayers)));
+            NS::Range::Make(0, getSliceCount())));
         if (!view)
             return m_texture.get();
 
         m_device.addResidentAllocation(view.get());
         MTL::Texture* raw = view.get();
         m_mipViews.emplace(mipLevel, std::move(view));
+        return raw;
+    }
+
+    MTL::Texture* TextureMTL::getStorageMipView(uint32_t mipLevel)
+    {
+        if (!m_isCubeMap)
+            return getMipView(mipLevel);
+
+        if (auto it = m_storageMipViews.find(mipLevel); it != m_storageMipViews.end())
+            return it->second.get();
+
+        // Metal requires an explicit MTLTextureType2DArray view to write cubemap faces via RWTexture2DArray.
+        auto view = NS::TransferPtr(m_texture->newTextureView(
+            m_pixelFormat,
+            MTL::TextureType2DArray,
+            NS::Range::Make(mipLevel, 1),
+            NS::Range::Make(0, getSliceCount())));
+        if (!view)
+            return m_texture.get();
+
+        m_device.addResidentAllocation(view.get());
+        MTL::Texture* raw = view.get();
+        m_storageMipViews.emplace(mipLevel, std::move(view));
         return raw;
     }
 
@@ -155,7 +203,7 @@ namespace NRI
         imageFormatBlock(m_format, blockBytes, blockSize);
 
         const uint32_t mips = mipOffsets.empty() ? 1u : std::min<uint32_t>(static_cast<uint32_t>(mipOffsets.size()), m_mipLevels);
-        const uint32_t slices = m_isCubeMap ? m_arrayLayers * 6 : m_arrayLayers;
+        const uint32_t slices = getSliceCount();
 
         for (uint32_t mip = 0; mip < mips; ++mip)
         {
