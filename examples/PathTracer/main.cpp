@@ -128,13 +128,21 @@ public:
             m_Mode = kDlssRR;
             return 1;
         }
+        if (!std::strcmp(argv[index], "--metalfx"))
+        {
+            m_Mode = kDlssRR;
+            return 1;
+        }
         if (index + 1 >= argc)
             return 0;
         if (!std::strcmp(argv[index], "--mode"))
         {
             const char* mode = argv[index + 1];
-            m_Mode = !std::strcmp(mode, "noisy") ? kNoisy : !std::strcmp(mode, "nrd") ? kNrd : !std::strcmp(mode, "dlss-rr") ? kDlssRR : kReference;
-            m_StreamlineWanted |= m_Mode == kDlssRR;
+            m_Mode = !std::strcmp(mode, "noisy") ? kNoisy
+                   : !std::strcmp(mode, "nrd") ? kNrd
+                   : (!std::strcmp(mode, "dlss-rr") || !std::strcmp(mode, "metalfx")) ? kDlssRR
+                   : kReference;
+            m_StreamlineWanted |= !std::strcmp(mode, "dlss-rr");
             return 2;
         }
         if (!std::strcmp(argv[index], "--guide"))
@@ -172,11 +180,20 @@ public:
 #endif
         if (m_NrdAvailable && !m_NrdShaders)
             std::printf("[PathTracer] NRD is available but NRD.hlsli was not found (vendors/NRD/Shaders): NRD mode is off\n");
-        // DLSS-RR: Streamline (enabled at device creation with --dlss-rr) and a GPU that supports Ray Reconstruction.
-        if (m_StreamlineWanted && nri::isUpscalerSupported(host.device, NRI_UPSCALER_TYPE_DLSS_RR))
+        // DLSS-RR (Vulkan/D3D12 with --dlss-rr) or MetalFX 4 Temporal Denoised Scaler (Metal 4, automatic).
+        if (host.IsMetal() && nri::isUpscalerSupported(host.device, NRI_UPSCALER_TYPE_METALFX_DENOISED))
+        {
+            m_Upscaler = nri::createUpscaler(host.device, NRI_UPSCALER_TYPE_METALFX_DENOISED);
+            m_UsingMetalFX = static_cast<bool>(m_Upscaler);
+        }
+        else if (m_StreamlineWanted && nri::isUpscalerSupported(host.device, NRI_UPSCALER_TYPE_DLSS_RR))
+        {
             m_Upscaler = nri::createUpscaler(host.device, NRI_UPSCALER_TYPE_DLSS_RR);
-        std::printf("[PathTracer] NRD: %s, DLSS-RR: %s\n", m_NrdAvailable && m_NrdShaders ? "available" : "not available",
-                    m_Upscaler ? "available" : m_StreamlineWanted ? "not supported (Streamline / GPU)" : "off (start with --dlss-rr)");
+        }
+        std::printf("[PathTracer] NRD: %s, %s: %s\n",
+                    m_NrdAvailable && m_NrdShaders ? "available" : "not available",
+                    host.IsMetal() ? "MetalFX 4 Denoised" : "DLSS-RR",
+                    m_Upscaler ? "available (key 4)" : (host.IsMetal() ? "not supported" : (m_StreamlineWanted ? "not supported (Streamline / GPU)" : "off (start with --dlss-rr)")));
 
         m_Frame.Create(host);
         m_PathTrace = host.Compute("path_tracer.slang", "csPathTrace");
@@ -332,7 +349,7 @@ public:
             rr.reset = m_ResetRR;
             m_ResetRR = false;
             rr.mode = NRI_UPSCALER_MODE_DLAA;     // (render size = output size; no jitter: the guides are pixel centres)
-            graph.AddPass("DLSS-RR", m_DenoiserPassFlags,
+            graph.AddPass(m_UsingMetalFX ? "MetalFX-Denoised" : "DLSS-RR", m_DenoiserPassFlags,
                 [&](nri::RGBuilder& b) {
                     for (const nri::RGTexture& t : { color, depth, motion, diffuseAlbedo, specularAlbedo, rrNormalRoughness, specularHitDistance })
                         b.Read(t, nri::RGTextureAccess::StorageRead);
@@ -340,7 +357,7 @@ public:
                 },
                 [this, rr](nri::RGPassContext& ctx) {
                     if (!m_Upscaler.evaluate(ctx.Cmd(), rr))
-                        ReportOnce(m_RRFailed, "DLSS-RR's evaluate call failed (see the [Streamline] lines above)");
+                        ReportOnce(m_RRFailed, m_UsingMetalFX ? "MetalFX Denoised evaluate call failed" : "DLSS-RR's evaluate call failed (see the [Streamline] lines above)");
                 });
         }
 
@@ -389,7 +406,7 @@ public:
             });
 
         char status[160];
-        std::snprintf(status, sizeof(status), "%s%s%s", m_Guide ? "guide: " : kModeNames[mode], m_Guide ? kGuideNames[m_Guide] : "",
+        std::snprintf(status, sizeof(status), "%s%s%s", m_Guide ? "guide: " : ModeName(mode), m_Guide ? kGuideNames[m_Guide] : "",
                       mode == kReference && !m_Guide ? (m_Paused ? " [paused: accumulating]" : " [Space: pause to accumulate]") : "");
         host.SetStatus(status);
 
@@ -448,9 +465,16 @@ private:
         return m_Mode;
     }
 
+    const char* ModeName(uint32_t mode) const
+    {
+        if (mode == kDlssRR && m_UsingMetalFX)
+            return "MetalFX 4 Denoised";
+        return kModeNames[mode];
+    }
+
     void PrintMode()
     {
-        std::printf("[PathTracer] mode: %s\n", kModeNames[m_Mode]);
+        std::printf("[PathTracer] mode: %s\n", ModeName(m_Mode));
         if (m_Mode == kNrd && !(m_NrdAvailable && m_NrdShaders))
             std::printf("[PathTracer]   NRD is not available in this build (vendors/NRD): showing the noisy image\n");
         if (m_Mode == kDlssRR && !m_Upscaler)
@@ -468,7 +492,7 @@ private:
         {
             const double ms = std::chrono::duration<double, std::milli>(now - m_LastRender).count();
             if (ms > 150.0)
-                std::printf("[PathTracer] slow frame: %.0f ms (mode %s, %u frames after the last switch)\n", ms, kModeNames[EffectiveMode()], m_FramesSinceSwitch);
+                std::printf("[PathTracer] slow frame: %.0f ms (mode %s, %u frames after the last switch)\n", ms, ModeName(EffectiveMode()), m_FramesSinceSwitch);
         }
         m_LastRender = now;
         ++m_FramesSinceSwitch;
@@ -667,7 +691,7 @@ private:
     // showed NRD's output changing and the final image not). --share-command-buffer turns it off, to compare.
     nri::RGPassFlags m_DenoiserPassFlags = nri::RGPassFlags::OwnCommandBuffer;
     nri::Upscaler m_Upscaler;
-    bool m_StreamlineWanted = false, m_NrdAvailable = false, m_NrdShaders = false, m_NrdFailed = false, m_RRFailed = false;
+    bool m_StreamlineWanted = false, m_UsingMetalFX = false, m_NrdAvailable = false, m_NrdShaders = false, m_NrdFailed = false, m_RRFailed = false;
     bool m_ResetNrd = true, m_ResetRR = true, m_Paused = false, m_FirstFrame = true;
     uint32_t m_Mode = kReference, m_Guide = 0, m_FrameIndex = 0, m_Accumulated = 0;
     float m_AnimTime = 0.0f, m_Exposure = 1.0f;

@@ -106,6 +106,23 @@ typedef struct NriSparsePageRange
     uint64_t pageCount;
 } NriSparsePageRange;
 
+typedef struct NriDeviceFeatures
+{
+    bool rayQuery;                    // Inline ray tracing (RayQuery / Metal intersector)
+    bool rayTracingPipelines;         // TraceRays + SBT (RayGen/Miss/ClosestHit/AnyHit/Callable)
+    bool hardwareRayTracing;          // Dedicated HW RT acceleration (RTX / RDNA2+ / Apple9+ M3/M4)
+    bool meshShaders;                 // Task/Object + Mesh shader pipelines
+    bool sparseBuffers;               // Virtual/sparse buffer page binding
+    bool multiDrawIndirectCount;      // Indirect draw with GPU-sourced draw count
+    bool timestampQueries;            // GPU timestamp queries
+    bool passBoundaryTimestampsOnly;  // True on TBDR GPUs (Apple Silicon) where timestamps sample at pass boundaries
+    bool unifiedMemory;               // CPU and GPU share physical memory (Apple Silicon / APUs)
+    bool shaderFloat16;               // Native 16-bit float ops in shaders
+    bool shaderInt64;                 // Native 64-bit integer ops in shaders
+    uint32_t waveSize;                // Default SIMD/wave/subgroup lane count (0 if unknown/None)
+    uint32_t maxPushDataSize;         // Maximum push data size in bytes
+} NriDeviceFeatures;
+
 NRI_API void NRI_CALL nriSetLogCallback(NriLogCallback callback, void* userData);
 NRI_API const char* NRI_CALL nriGetLastError(void);
 

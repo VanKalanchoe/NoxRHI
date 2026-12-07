@@ -1,6 +1,9 @@
 #define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#ifdef __APPLE__
+#include <SDL3/SDL_metal.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -34,12 +37,22 @@ static void onRgLog(nri::RGLogLevel level, std::string_view message, void* userD
         ++g_validationErrors;
 }
 
-static nri::NativeWindowHandle getWindowHandle(SDL_Window* window)
+static nri::NativeWindowHandle getWindowHandle(SDL_Window* window, void** outMetalView)
 {
     nri::NativeWindowHandle handle{};
 #ifdef _WIN32
+    (void)outMetalView;
     handle.type = NRI_WINDOW_SYSTEM_WIN32;
     handle.hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+#elif defined(__APPLE__)
+    SDL_MetalView view = SDL_Metal_CreateView(window);
+    if (outMetalView)
+        *outMetalView = view;
+    handle.type = NRI_WINDOW_SYSTEM_METAL;
+    handle.hwnd = view ? SDL_Metal_GetLayer(view) : nullptr;
+#else
+    (void)window;
+    (void)outMetalView;
 #endif
     return handle;
 }
@@ -89,6 +102,7 @@ namespace
     struct AppState
     {
         SDL_Window* window = nullptr;
+        void* metalView = nullptr;
         int width = 800;
         int height = 600;
         int maxFrames = -1;
@@ -124,6 +138,8 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
             api = NRI_GRAPHICS_API_VULKAN;
         else if (std::strcmp(argv[i], "--dx12") == 0 || std::strcmp(argv[i], "--d3d12") == 0)
             api = NRI_GRAPHICS_API_D3D12;
+        else if (std::strcmp(argv[i], "--metal") == 0 || std::strcmp(argv[i], "--mtl") == 0)
+            api = NRI_GRAPHICS_API_METAL;
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO))
@@ -132,7 +148,12 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
         return SDL_APP_FAILURE;
     }
 
-    state->window = SDL_CreateWindow("NoxRHI RenderGraphTriangle (NRIRenderGraph + NRIHPP)", state->width, state->height, SDL_WINDOW_RESIZABLE);
+    SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE;
+#ifdef __APPLE__
+    if (api == NRI_GRAPHICS_API_METAL)
+        winFlags |= SDL_WINDOW_METAL;
+#endif
+    state->window = SDL_CreateWindow("NoxRHI RenderGraphTriangle (NRIRenderGraph + NRIHPP)", state->width, state->height, winFlags);
     if (!state->window)
     {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -148,7 +169,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
 #endif
         nri::DeviceDesc devDesc{};
         devDesc.api = api;
-        devDesc.window = getWindowHandle(state->window);
+        devDesc.window = getWindowHandle(state->window, &state->metalView);
         devDesc.enableValidation = kEnableValidation;
         devDesc.shaderCacheDir = "shader_cache_triangle";
         devDesc.logCallback = onNriLog;

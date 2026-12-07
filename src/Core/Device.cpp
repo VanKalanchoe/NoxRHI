@@ -7,6 +7,9 @@
 #if defined(_WIN32) && defined(NRI_ENABLE_D3D12)
 #include "D3D12/DeviceD3D12.h"
 #endif
+#if defined(__APPLE__) && defined(NRI_ENABLE_METAL)
+#include "Metal/DeviceMTL.h"
+#endif
 #ifdef NRI_ENABLE_NONE
 #include "None/DeviceNone.h"
 #endif
@@ -38,7 +41,11 @@ namespace NRI
             throw std::runtime_error("None (no-GPU) backend is disabled in this NoxRHI build.");
 #endif
         case GraphicsAPI::Metal:
-            throw std::runtime_error("Metal backend not implemented yet!");
+#if defined(__APPLE__) && defined(NRI_ENABLE_METAL)
+            return std::make_unique<DeviceMTL>(desc);
+#else
+            throw std::runtime_error("Metal backend is disabled in this NoxRHI build.");
+#endif
         }
         return nullptr;
     }

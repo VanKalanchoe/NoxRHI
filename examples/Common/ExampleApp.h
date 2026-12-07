@@ -15,6 +15,9 @@
 #define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#ifdef __APPLE__
+#include <SDL3/SDL_metal.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -131,7 +134,11 @@ namespace nox
     class Host
     {
     public:
+#ifdef __APPLE__
+        NriGraphicsAPI api = NRI_GRAPHICS_API_METAL;
+#else
         NriGraphicsAPI api = NRI_GRAPHICS_API_VULKAN;
+#endif
         nri::Device device;
         nri::Swapchain swapchain;
         nri::DescriptorHeap resources;
@@ -142,9 +149,10 @@ namespace nox
         bool tearing = false;
 
         bool IsD3D12() const { return api == NRI_GRAPHICS_API_D3D12; }
+        bool IsMetal() const { return api == NRI_GRAPHICS_API_METAL; }
         // Text shown after the API and fps in the window title (and printed when it changes, at most once a second).
         void SetStatus(std::string status) { m_Status = std::move(status); }
-        const char* ApiName() const { return IsD3D12() ? "Direct3D 12" : "Vulkan"; }
+        const char* ApiName() const { return IsMetal() ? "Metal 4" : IsD3D12() ? "Direct3D 12" : "Vulkan"; }
 
         // --- shaders and pipelines -------------------------------------------------------------------------------------------------
 
@@ -241,10 +249,10 @@ namespace nox
             return refs;
         }
 
-        // The TLAS reference for nox_gpu.slang's LoadTlas: its address on Vulkan, a descriptor slot on D3D12.
+        // The TLAS reference for nox_gpu.slang's LoadTlas: its address on Vulkan, a descriptor slot on D3D12 and Metal 4.
         uint64_t TlasRef(const nri::AccelerationStructure& tlas)
         {
-            return IsD3D12() ? nriRegisterAccelerationStructure(resources.handle(), tlas.handle(), ~0u) : tlas.getDeviceAddress();
+            return (IsD3D12() || IsMetal()) ? nriRegisterAccelerationStructure(resources.handle(), tlas.handle(), ~0u) : tlas.getDeviceAddress();
         }
 
         // --- textures ------------------------------------------------------------------------------------------------------------
@@ -355,6 +363,8 @@ namespace nox
                     api = NRI_GRAPHICS_API_VULKAN;
                 else if (!std::strcmp(argv[i], "--dx12") || !std::strcmp(argv[i], "--d3d12"))
                     api = NRI_GRAPHICS_API_D3D12;
+                else if (!std::strcmp(argv[i], "--metal") || !std::strcmp(argv[i], "--mtl"))
+                    api = NRI_GRAPHICS_API_METAL;
                 else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc)
                     m_MaxFrames = std::atoi(argv[++i]);
                 else if (!std::strcmp(argv[i], "--vsync"))
@@ -384,7 +394,12 @@ namespace nox
                 std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
                 return false;
             }
-            m_Window = SDL_CreateWindow(Title(0.0f).c_str(), m_Width, m_Height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+            SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifdef __APPLE__
+            if (IsMetal())
+                winFlags |= SDL_WINDOW_METAL;
+#endif
+            m_Window = SDL_CreateWindow(Title(0.0f).c_str(), m_Width, m_Height, winFlags);
             if (!m_Window)
             {
                 std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -399,11 +414,18 @@ namespace nox
 #ifdef _WIN32
                 desc.window.type = NRI_WINDOW_SYSTEM_WIN32;
                 desc.window.hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(m_Window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+#elif defined(__APPLE__)
+                if (IsMetal())
+                {
+                    m_MetalView = SDL_Metal_CreateView(m_Window);
+                    desc.window.type = NRI_WINDOW_SYSTEM_METAL;
+                    desc.window.hwnd = m_MetalView ? SDL_Metal_GetLayer(m_MetalView) : nullptr;
+                }
 #endif
 #ifndef NDEBUG
                 desc.enableValidation = true;
 #endif
-                const std::string cache = std::string("shader_cache_") + example.Name() + (IsD3D12() ? "_dx12" : "_vk");
+                const std::string cache = std::string("shader_cache_") + example.Name() + (IsMetal() ? "_mtl" : IsD3D12() ? "_dx12" : "_vk");
                 desc.shaderCacheDir = cache.c_str();
                 desc.logCallback = OnNriLog;
                 example.ConfigureDevice(desc);
@@ -595,7 +617,15 @@ namespace nox
                 m_Watches.clear();
                 m_Example->Shutdown(*this);
                 graph.ReleaseResources();
+                swapchain.reset();
             }
+#ifdef __APPLE__
+            if (m_MetalView)
+            {
+                SDL_Metal_DestroyView(m_MetalView);
+                m_MetalView = nullptr;
+            }
+#endif
             const bool failed = result == SDL_APP_FAILURE || g_Errors > 0;
             if (m_Example)
                 std::printf("[%s] %s: %llu frames, %d error(s)%s\n", m_Example->Name(), ApiName(), static_cast<unsigned long long>(m_FrameNumber), g_Errors,
@@ -870,6 +900,9 @@ namespace nox
         Example* m_Example = nullptr;
         std::string m_Status, m_PrintedStatus;
         SDL_Window* m_Window = nullptr;
+#ifdef __APPLE__
+        SDL_MetalView m_MetalView = nullptr;
+#endif
         std::filesystem::path m_BaseDir = ".";
         int m_Width = 1280, m_Height = 720;
         int m_MaxFrames = -1;

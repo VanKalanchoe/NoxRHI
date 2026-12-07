@@ -152,6 +152,9 @@ namespace detail
 #ifdef _WIN32
         handle.type = NRI_WINDOW_SYSTEM_WIN32;
         handle.hwnd = viewport->PlatformHandleRaw ? viewport->PlatformHandleRaw : viewport->PlatformHandle;
+#elif defined(__APPLE__)
+        handle.type = NRI_WINDOW_SYSTEM_METAL;
+        handle.hwnd = viewport->PlatformHandleRaw ? viewport->PlatformHandleRaw : viewport->PlatformHandle;
 #endif
         const uint64_t vpHandle = bd->imgui.createViewport(NriImguiViewportDesc{
             .window = handle,

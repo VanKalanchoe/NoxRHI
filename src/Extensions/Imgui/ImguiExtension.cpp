@@ -16,6 +16,22 @@ namespace NRI
     namespace
     {
         constexpr const char* kImguiShaderSource = R"SLANG(
+#ifdef NOX_METAL
+struct NoxMetalResourceHeap
+{
+    Texture2D<float4> textures[4096];
+    RWTexture2D<float4> rwTextures[4096];
+    RWTexture2D<int> rwTexturesInt[4096];
+    RaytracingAccelerationStructure tlases[64];
+};
+struct NoxMetalSamplerHeap
+{
+    SamplerState samplers[256];
+};
+ParameterBlock<NoxMetalResourceHeap> g_NoxResourceHeap;
+ParameterBlock<NoxMetalSamplerHeap> g_NoxSamplerHeap;
+#endif
+
 struct ImGuiVertex
 {
     float2 pos;
@@ -57,6 +73,14 @@ VSOut vertMain(uint vertexId : SV_VertexID, uniform PushConstants pc)
 #ifdef NOX_VULKAN
     ImGuiVertex* verts = (ImGuiVertex*)pc.vbAddress;
     ImGuiVertex v = verts[resolvedVertex];
+#elif defined(NOX_METAL)
+    // ImDrawVert is 20 bytes packed; read as 5 uint32 words to avoid MSL float2 8-byte struct padding.
+    uint* words = (uint*)pc.vbAddress;
+    uint base = resolvedVertex * 5u;
+    ImGuiVertex v;
+    v.pos = float2(asfloat(words[base + 0u]), asfloat(words[base + 1u]));
+    v.uv  = float2(asfloat(words[base + 2u]), asfloat(words[base + 3u]));
+    v.col = words[base + 4u];
 #else
     ByteAddressBuffer vb = ByteAddressBuffer.Handle(uint2(pc.vbSlot, 0));
     uint baseOffset = resolvedVertex * 20u;
@@ -85,9 +109,13 @@ VSOut vertMain(uint vertexId : SV_VertexID, uniform PushConstants pc)
 [shader("fragment")]
 float4 fragMain(VSOut input, uniform PushConstants pc) : SV_Target
 {
+#ifdef NOX_METAL
+    return input.color * g_NoxResourceHeap.textures[pc.imageHeapOffset + pc.texSlot].Sample(g_NoxSamplerHeap.samplers[pc.samplerSlot], input.uv);
+#else
     Texture2D tex = Texture2D.Handle(uint2(pc.imageHeapOffset + pc.texSlot, 0));
     SamplerState linearSampler = SamplerState.Handle(uint2(pc.samplerSlot, 0));
     return input.color * tex.Sample(linearSampler, input.uv);
+#endif
 }
 )SLANG";
 
@@ -710,6 +738,14 @@ float4 fragMain(VSOut input, uniform PushConstants pc) : SV_Target
         }
 
         vp->skipPresent = true;
+        const uint32_t fbWidth = static_cast<uint32_t>(std::max(0.0f, drawData.displaySize[0] * drawData.framebufferScale[0]));
+        const uint32_t fbHeight = static_cast<uint32_t>(std::max(0.0f, drawData.displaySize[1] * drawData.framebufferScale[1]));
+        if (fbWidth > 0 && fbHeight > 0 && (fbWidth != vp->width || fbHeight != vp->height))
+        {
+            vp->width = fbWidth;
+            vp->height = fbHeight;
+            vp->needsResize = true;
+        }
         if (vp->width == 0 || vp->height == 0)
             return;
 

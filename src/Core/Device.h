@@ -48,6 +48,13 @@ namespace NRI
         virtual bool supportsSparseBuffers() const { return false; }
         // Task (amplification) + mesh shader pipelines. Vulkan picks only devices with VK_EXT_mesh_shader, so it is always true there.
         virtual bool supportsMeshShaders() const { return true; }
+        virtual DeviceFeatures getFeatures() const
+        {
+            DeviceFeatures f{};
+            f.meshShaders = supportsMeshShaders();
+            f.sparseBuffers = supportsSparseBuffers();
+            return f;
+        }
         virtual uint64_t getSparseBufferReserveLimit() const { return 0; }
         virtual bool updateSparseBuffer(Buffer& buffer, std::span<const SparsePageRange> commits, std::span<const SparsePageRange> releases)
         {

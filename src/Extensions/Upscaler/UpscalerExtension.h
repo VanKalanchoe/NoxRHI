@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "../../Core/Device.h"
+#include "MetalFXUpscaler.h"
 #include "StreamlineContext.h"
 #include "NRI/Extensions/NRIUpscaler.h"
 
@@ -21,5 +22,6 @@ namespace NRI
     private:
         std::shared_ptr<Device> m_device;
         NriUpscalerType m_type = NRI_UPSCALER_TYPE_DLSS_SR;
+        std::unique_ptr<MetalFXUpscaler> m_metalFX;
     };
 }

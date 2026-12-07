@@ -92,6 +92,23 @@ namespace NRI
         {
             return m_surfaceFormat.format == vk::Format::eB8G8R8A8Srgb || m_surfaceFormat.format == vk::Format::eB8G8R8A8Unorm;
         }
+        DeviceFeatures getFeatures() const override
+        {
+            DeviceFeatures f{};
+            f.rayQuery = true;
+            f.rayTracingPipelines = true;
+            f.hardwareRayTracing = true;
+            f.meshShaders = supportsMeshShaders();
+            f.sparseBuffers = supportsSparseBuffers();
+            f.multiDrawIndirectCount = true;
+            f.timestampQueries = true;
+            f.passBoundaryTimestampsOnly = false;
+            f.unifiedMemory = false;
+            f.shaderFloat16 = true;
+            f.shaderInt64 = true;
+            f.maxPushDataSize = 128;
+            return f;
+        }
 
         vk::raii::ImageView createImageView(vk::Image const& image, vk::Format format, vk::ImageAspectFlags aspectFlags, uint32_t mipLevels);
         uint32_t findMemoryType(uint32_t typeFilter, vk::MemoryPropertyFlags properties);

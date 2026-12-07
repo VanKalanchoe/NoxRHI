@@ -96,6 +96,9 @@ public:
 
     void Init(nox::Host& host) override
     {
+        if (!host.device.getFeatures().rayTracingPipelines)
+            throw std::runtime_error("this backend does not support ray tracing pipelines (TraceRays/SBT); use inline RayQuery examples instead");
+
         const std::vector<Vertex> cube = MakeCube();
         std::vector<uint32_t> indices(cube.size());
         for (uint32_t i = 0; i < indices.size(); ++i)

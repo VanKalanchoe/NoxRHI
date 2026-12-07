@@ -28,10 +28,12 @@ else()
 endif()
 
 if(APPLE)
-    # macOS targets a native Metal backend (no Vulkan/MoltenVK or D3D12 libraries on macOS).
+    # macOS targets a native Metal 4 backend (no Vulkan/MoltenVK or D3D12 libraries on macOS).
     set(_NRI_DEFAULT_VULKAN OFF)
+    set(_NRI_DEFAULT_METAL ON)
 else()
     set(_NRI_DEFAULT_VULKAN ON)
+    set(_NRI_DEFAULT_METAL OFF)
 endif()
 
 option(NRI_STATIC_LIBRARY    "Build NoxRHI core as a static library instead of a shared DLL" OFF)
@@ -39,6 +41,7 @@ option(NRI_BUILD_HPP         "Provide header-only C++20 NRIHPP target" ON)
 option(NRI_BUILD_RENDERGRAPH "Build NRIRenderGraph target on top of NRIHPP" ON)
 option(NRI_ENABLE_VULKAN     "Enable Vulkan backend" ${_NRI_DEFAULT_VULKAN})
 option(NRI_ENABLE_D3D12      "Enable D3D12 backend" ${_NRI_DEFAULT_D3D12})
+option(NRI_ENABLE_METAL      "Enable Metal 4 backend (macOS)" ${_NRI_DEFAULT_METAL})
 option(NRI_ENABLE_NONE       "Enable No-GPU / Dedicated Server (None) backend" ON)
 option(NRI_ENABLE_SLANG      "Enable Slang shader compiler extension" ON)
 option(NRI_ENABLE_STREAMLINE "Enable NVIDIA Streamline (DLSS-SR / DLSS-RR) extension" ${_NRI_DEFAULT_STREAMLINE})
@@ -61,8 +64,10 @@ set(NOXRHI_CORE_SOURCES
     src/Core/Device.cpp
     src/Extensions/Wrapper/WrapperVK.cpp
     src/Extensions/Wrapper/WrapperD3D12.cpp
+    src/Extensions/Wrapper/WrapperMTL.cpp
     src/Extensions/Imgui/ImguiExtension.cpp
     src/Extensions/Upscaler/StreamlineContext.cpp
+    src/Extensions/Upscaler/MetalFXUpscaler.cpp
     src/Extensions/Upscaler/UpscalerExtension.cpp
     src/Extensions/Denoiser/NrdIntegrationHost.cpp
     src/Extensions/Denoiser/DenoiserExtension.cpp
@@ -79,6 +84,7 @@ endif()
 
 set(NOXRHI_VMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/VulkanMemoryAllocator-Hpp" CACHE PATH "Path to VulkanMemoryAllocator-Hpp")
 set(NOXRHI_D3D12MA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/D3D12MemoryAllocator" CACHE PATH "Path to D3D12MemoryAllocator")
+set(NOXRHI_METAL_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/metal-cpp" CACHE PATH "Path to Apple metal-cpp")
 set(NOXRHI_SLANG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/slang" CACHE PATH "Path to Slang SDK")
 set(NOXRHI_STREAMLINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/Streamline" CACHE PATH "Path to NVIDIA Streamline SDK")
 set(NOXRHI_NRD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/NRD" CACHE PATH "Path to NVIDIA NRD SDK")
@@ -99,6 +105,17 @@ if(WIN32 AND NRI_ENABLE_D3D12)
         )
         target_link_libraries(D3D12MemoryAllocator PUBLIC d3d12 dxgi)
     endif()
+endif()
+
+if(APPLE AND NRI_ENABLE_METAL)
+    if(NOT EXISTS "${NOXRHI_METAL_CPP_DIR}/Metal/Metal.hpp")
+        message(FATAL_ERROR "NRI_ENABLE_METAL: metal-cpp headers not found in ${NOXRHI_METAL_CPP_DIR}. Run scripts/install_dependencies.sh first.")
+    endif()
+    file(GLOB NOXRHI_METAL_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Core/Metal/*.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Core/Metal/*.h"
+    )
+    list(APPEND NOXRHI_CORE_SOURCES ${NOXRHI_METAL_SOURCES})
 endif()
 
 if(NRI_ENABLE_NONE)
@@ -156,6 +173,17 @@ if(WIN32 AND NRI_ENABLE_D3D12)
     if(TARGET D3D12MemoryAllocator)
         target_link_libraries(NoxRHI PRIVATE D3D12MemoryAllocator)
     endif()
+endif()
+
+if(APPLE AND NRI_ENABLE_METAL)
+    target_compile_definitions(NoxRHI PRIVATE NRI_ENABLE_METAL=1)
+    target_include_directories(NoxRHI SYSTEM PRIVATE "${NOXRHI_METAL_CPP_DIR}")
+    target_link_libraries(NoxRHI PRIVATE
+        "-framework Metal"
+        "-framework MetalFX"
+        "-framework QuartzCore"
+        "-framework Foundation"
+    )
 endif()
 
 if(NRI_ENABLE_NONE)
@@ -235,6 +263,9 @@ endif()
 if(NRI_ENABLE_PCH)
     target_precompile_headers(NoxRHI PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/Core/NoxRHIPCH.h")
     set_source_files_properties(src/Extensions/Denoiser/NrdIntegrationHost.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    if(APPLE AND NRI_ENABLE_METAL)
+        set_source_files_properties(src/Core/Metal/MetalCppImpl.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    endif()
 endif()
 
 # -----------------------------------------------------------------------------
@@ -273,7 +304,7 @@ if(NRI_BUILD_EXAMPLES)
     enable_testing()
 
     set(_NRI_HAS_GPU_BACKEND OFF)
-    if(NRI_ENABLE_VULKAN OR (WIN32 AND NRI_ENABLE_D3D12))
+    if(NRI_ENABLE_VULKAN OR (WIN32 AND NRI_ENABLE_D3D12) OR (APPLE AND NRI_ENABLE_METAL))
         set(_NRI_HAS_GPU_BACKEND ON)
     endif()
 
@@ -295,7 +326,7 @@ if(NRI_BUILD_EXAMPLES)
     endif()
 
     if(_NRI_HAS_GPU_BACKEND)
-    find_package(SDL3 CONFIG REQUIRED)
+    find_package(SDL3 CONFIG QUIET)
 
     function(noxrhi_copy_streamline_nrd_deps target_name)
         if(WIN32)
@@ -419,6 +450,7 @@ if(NRI_BUILD_EXAMPLES)
     noxrhi_copy_core_dll(StreamlineNRDDemo)
     noxrhi_copy_streamline_nrd_deps(StreamlineNRDDemo)
 
+    if(SDL3_FOUND)
     add_executable(ClearScreen examples/ClearScreen/main.cpp)
     target_link_libraries(ClearScreen PRIVATE NoxRHI::HPP SDL3::SDL3)
     noxrhi_copy_runtime_deps(ClearScreen)
@@ -498,6 +530,9 @@ if(NRI_BUILD_EXAMPLES)
         endif()
     endif()
     else()
-        message(STATUS "NoxRHI: No GPU backend enabled (macOS Metal pending); building HeadlessNone example only.")
+        message(STATUS "NoxRHI: SDL3 not found; built headless GPU examples (HeadlessRender, ShaderCompat, StreamlineNRDDemo) only.")
+    endif()
+    else()
+        message(STATUS "NoxRHI: No GPU backend enabled; building HeadlessNone example only.")
     endif()
 endif()

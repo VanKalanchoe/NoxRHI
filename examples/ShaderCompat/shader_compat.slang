@@ -27,7 +27,7 @@ struct Push
 
 uint LoadIn(Push pc, uint index)
 {
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
     return ((uint*)pc.inAddress)[index];
 #else
     ByteAddressBuffer buffer = ByteAddressBuffer.Handle(uint2(pc.inSlot, 0));
@@ -42,7 +42,7 @@ float LoadInFloat(Push pc, uint index)
 
 void StoreOut(Push pc, uint index, uint value)
 {
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
     ((uint*)pc.outAddress)[index] = value;
 #else
     RWByteAddressBuffer buffer = RWByteAddressBuffer.Handle(uint2(pc.outSlot, 0));
@@ -58,7 +58,7 @@ void StoreOutFloat(Push pc, uint index, float value)
 uint AtomicAddOut(Push pc, uint index, uint value)
 {
     uint previous = 0;
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
     InterlockedAdd(((uint*)pc.outAddress)[index], value, previous);
 #else
     RWByteAddressBuffer buffer = RWByteAddressBuffer.Handle(uint2(pc.outSlot, 0));
@@ -69,7 +69,7 @@ uint AtomicAddOut(Push pc, uint index, uint value)
 
 void AtomicMaxOut(Push pc, uint index, uint value)
 {
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
     InterlockedMax(((uint*)pc.outAddress)[index], value);
 #else
     RWByteAddressBuffer buffer = RWByteAddressBuffer.Handle(uint2(pc.outSlot, 0));
@@ -133,7 +133,7 @@ void csStructLayout(uint3 id : SV_DispatchThreadID, uniform Push pc)
 {
     BufferRef<LayoutProbe> probes;
     BufferRef<uint> words;
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
     probes.handle = pc.inAddress;
 #else
     probes.handle = pc.inSlot;
@@ -284,7 +284,7 @@ void csInt64(uint3 id : SV_DispatchThreadID, uniform Push pc)
 float4x4 LoadMatrix(Push pc, uint first)
 {
     BufferRef<float4x4> matrices;
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
     matrices.handle = pc.inAddress;
 #else
     matrices.handle = pc.inSlot;
@@ -316,9 +316,9 @@ void csTextureSample(uint3 id : SV_DispatchThreadID, uniform Push pc)
 {
     // A 4 x 4 RGBA8 texture; 16 sample points: (i % 4, i / 4) texel centres with the nearest sampler (exact texels), then the same
     // points + half a texel with the linear sampler (the average of four texels).
-    Texture2D texture = Texture2D.Handle(uint2(pc.texSlot, 0));
-    SamplerState pointSampler = SamplerState.Handle(uint2(pc.pointSampler, 0));
-    SamplerState linearSampler = SamplerState.Handle(uint2(pc.linearSampler, 0));
+    Texture2D texture = Tex2D(pc.texSlot);
+    SamplerState pointSampler = Sampler(pc.pointSampler);
+    SamplerState linearSampler = Sampler(pc.linearSampler);
     const uint i = id.x;
     const float2 centre = (float2(i % 4, i / 4) + 0.5) / 4.0;
     const float4 nearest = texture.SampleLevel(pointSampler, centre, 0);
@@ -337,7 +337,7 @@ void csTextureSample(uint3 id : SV_DispatchThreadID, uniform Push pc)
 [numthreads(8, 8, 1)]
 void csStorageTexture(uint3 id : SV_DispatchThreadID, uniform Push pc)
 {
-    RWTexture2D<float4> output = RWTexture2D<float4>.Handle(uint2(pc.storageTexSlot, 0));
+    RWTexture2D<float4> output = RWTex2D(pc.storageTexSlot);
     const uint2 size = pc.uparams.xy;
     if (any(id.xy >= size))
         return;
@@ -356,7 +356,7 @@ void csRayQuery(uint3 id : SV_DispatchThreadID, uniform Push pc)
 #ifdef NOX_VULKAN
     RaytracingAccelerationStructure tlas = RaytracingAccelerationStructure(pc.tlasAddress);
 #else
-    RaytracingAccelerationStructure tlas = RaytracingAccelerationStructure.Handle(uint2(pc.tlasSlot, 0));
+    RaytracingAccelerationStructure tlas = LoadTlas(pc.tlasSlot);
 #endif
     RayDesc ray;
     ray.Origin = float3(-0.23 + (float(id.x) + 0.5) * (1.5 / 8.0), -0.23 + (float(id.y) + 0.5) * (1.5 / 8.0), 0.0);
@@ -377,7 +377,7 @@ RaytracingAccelerationStructure PushTlas(Push pc)
 #ifdef NOX_VULKAN
     return RaytracingAccelerationStructure(pc.tlasAddress);
 #else
-    return RaytracingAccelerationStructure.Handle(uint2(pc.tlasSlot, 0));
+    return LoadTlas(pc.tlasSlot);
 #endif
 }
 
@@ -386,7 +386,7 @@ void TraceInstances(uint3 id, Push pc)
 #ifdef NOX_VULKAN
     RaytracingAccelerationStructure tlas = RaytracingAccelerationStructure(pc.tlasAddress);
 #else
-    RaytracingAccelerationStructure tlas = RaytracingAccelerationStructure.Handle(uint2(pc.tlasSlot, 0));
+    RaytracingAccelerationStructure tlas = LoadTlas(pc.tlasSlot);
 #endif
     const uint ray = id.y * 16 + id.x;
     RayDesc desc;

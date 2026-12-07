@@ -6,8 +6,11 @@ NRI_EXTERN_C_BEGIN
 
 typedef enum NriUpscalerType
 {
-    NRI_UPSCALER_TYPE_DLSS_SR = 0, // DLSS Super Resolution
-    NRI_UPSCALER_TYPE_DLSS_RR = 1  // DLSS Ray Reconstruction
+    NRI_UPSCALER_TYPE_DLSS_SR = 0,          // DLSS Super Resolution
+    NRI_UPSCALER_TYPE_DLSS_RR = 1,          // DLSS Ray Reconstruction
+    NRI_UPSCALER_TYPE_METALFX_TEMPORAL = 2, // MetalFX 4 Temporal Scaler
+    NRI_UPSCALER_TYPE_METALFX_DENOISED = 3, // MetalFX 4 Temporal Denoised Scaler (ray tracing denoiser + upscaler)
+    NRI_UPSCALER_TYPE_METALFX_SPATIAL = 4   // MetalFX 4 Spatial Scaler
 } NriUpscalerType;
 
 typedef enum NriUpscalerMode

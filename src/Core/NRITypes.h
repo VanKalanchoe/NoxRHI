@@ -74,6 +74,23 @@ namespace NRI
         uint32_t allocationCount = 0;
     };
 
+    struct DeviceFeatures
+    {
+        bool rayQuery = false;
+        bool rayTracingPipelines = false;
+        bool hardwareRayTracing = false;
+        bool meshShaders = false;
+        bool sparseBuffers = false;
+        bool multiDrawIndirectCount = false;
+        bool timestampQueries = false;
+        bool passBoundaryTimestampsOnly = false;
+        bool unifiedMemory = false;
+        bool shaderFloat16 = false;
+        bool shaderInt64 = false;
+        uint32_t waveSize = 0;
+        uint32_t maxPushDataSize = 128;
+    };
+
     enum class CompareOp : uint8_t
     {
         Never = 0,

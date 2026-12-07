@@ -215,7 +215,9 @@ namespace
             nri::DeviceDesc desc{};
             desc.api = api;
             desc.window.type = NRI_WINDOW_SYSTEM_HEADLESS;
-            desc.shaderCacheDir = api == NRI_GRAPHICS_API_D3D12 ? "shader_cache_compat_dx12" : "shader_cache_compat_vk";
+            desc.shaderCacheDir = api == NRI_GRAPHICS_API_D3D12 ? "shader_cache_compat_dx12"
+                                : api == NRI_GRAPHICS_API_METAL ? "shader_cache_compat_mtl"
+                                : "shader_cache_compat_vk";
             desc.logCallback = OnNriLog;
             m_Device = nri::createDevice(desc);
 
@@ -1451,7 +1453,9 @@ namespace
     std::map<std::string, Result> RunSuite(NriGraphicsAPI api, const std::string& shaderPath, const std::vector<Test>& tests, const std::string& only)
     {
         std::map<std::string, Result> results;
-        const char* apiName = api == NRI_GRAPHICS_API_D3D12 ? "D3D12" : api == NRI_GRAPHICS_API_NONE ? "None (no GPU)" : "Vulkan";
+        const char* apiName = api == NRI_GRAPHICS_API_D3D12 ? "D3D12"
+                            : api == NRI_GRAPHICS_API_METAL ? "Metal 4"
+                            : api == NRI_GRAPHICS_API_NONE ? "None (no GPU)" : "Vulkan";
         std::printf("\n=== %s ===\n", apiName);
         std::unique_ptr<Suite> suite;
         try
@@ -1530,11 +1534,17 @@ int main(int argc, char** argv)
             apis.push_back(NRI_GRAPHICS_API_VULKAN);
         else if (!std::strcmp(argv[i], "--dx12") || !std::strcmp(argv[i], "--d3d12"))
             apis.push_back(NRI_GRAPHICS_API_D3D12);
+        else if (!std::strcmp(argv[i], "--metal") || !std::strcmp(argv[i], "--mtl"))
+            apis.push_back(NRI_GRAPHICS_API_METAL);
         else if (!std::strcmp(argv[i], "--all"))
         {
+#ifdef __APPLE__
+            apis = { NRI_GRAPHICS_API_METAL };
+#else
             apis = { NRI_GRAPHICS_API_VULKAN };
 #ifdef _WIN32
             apis.push_back(NRI_GRAPHICS_API_D3D12);
+#endif
 #endif
         }
         else if (!std::strcmp(argv[i], "--none"))
@@ -1554,6 +1564,8 @@ int main(int argc, char** argv)
     {
 #ifdef _WIN32
         apis = { NRI_GRAPHICS_API_VULKAN, NRI_GRAPHICS_API_D3D12 };
+#elif defined(__APPLE__)
+        apis = { NRI_GRAPHICS_API_METAL };
 #else
         apis = { NRI_GRAPHICS_API_VULKAN };
 #endif

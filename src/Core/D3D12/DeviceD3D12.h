@@ -77,6 +77,23 @@ namespace NRI
         QueueTimelineValues getCompletedTimelineValues() const override;
 
         bool supportsMeshShaders() const override { return m_meshShaders; }
+        DeviceFeatures getFeatures() const override
+        {
+            DeviceFeatures f{};
+            f.rayQuery = true;
+            f.rayTracingPipelines = true;
+            f.hardwareRayTracing = true;
+            f.meshShaders = m_meshShaders;
+            f.sparseBuffers = supportsSparseBuffers();
+            f.multiDrawIndirectCount = true;
+            f.timestampQueries = true;
+            f.passBoundaryTimestampsOnly = false;
+            f.unifiedMemory = false;
+            f.shaderFloat16 = true;
+            f.shaderInt64 = true;
+            f.maxPushDataSize = 128;
+            return f;
+        }
 
         // ExecuteIndirect's command signature for indirect mesh draws: one D3D12_DISPATCH_MESH_ARGUMENTS (three uint32 group counts, the
         // same bytes as Vulkan's VkDrawMeshTasksIndirectCommandEXT) every `stride` bytes. Created once per stride, kept for the device.

@@ -1,6 +1,9 @@
 #define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#ifdef __APPLE__
+#include <SDL3/SDL_metal.h>
+#endif
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -38,12 +41,27 @@ static void onRgLog(nri::RGLogLevel level, std::string_view message, void* userD
         ++g_validationErrors;
 }
 
-static nri::NativeWindowHandle getWindowHandle(SDL_Window* window)
+static nri::NativeWindowHandle getWindowHandle(SDL_Window* window, NriGraphicsAPI api
+#ifdef __APPLE__
+    , SDL_MetalView* outMetalView
+#endif
+)
 {
     nri::NativeWindowHandle handle{};
 #ifdef _WIN32
+    (void)api;
     handle.type = NRI_WINDOW_SYSTEM_WIN32;
     handle.hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+#elif defined(__APPLE__)
+    if (api == NRI_GRAPHICS_API_METAL)
+    {
+        *outMetalView = SDL_Metal_CreateView(window);
+        handle.type = NRI_WINDOW_SYSTEM_METAL;
+        handle.hwnd = *outMetalView ? SDL_Metal_GetLayer(*outMetalView) : nullptr;
+    }
+#else
+    (void)window;
+    (void)api;
 #endif
     return handle;
 }
@@ -115,6 +133,9 @@ namespace
     struct AppState
     {
         SDL_Window* window = nullptr;
+#ifdef __APPLE__
+        SDL_MetalView metalView = nullptr;
+#endif
         int width = 1024;
         int height = 768;
         int maxFrames = -1;
@@ -234,6 +255,8 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
             api = NRI_GRAPHICS_API_VULKAN;
         else if (std::strcmp(argv[i], "--dx12") == 0 || std::strcmp(argv[i], "--d3d12") == 0)
             api = NRI_GRAPHICS_API_D3D12;
+        else if (std::strcmp(argv[i], "--metal") == 0 || std::strcmp(argv[i], "--mtl") == 0)
+            api = NRI_GRAPHICS_API_METAL;
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO))
@@ -242,12 +265,18 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
         return SDL_APP_FAILURE;
     }
 
-    state->window = SDL_CreateWindow("NoxRHI TexturedQuads (DescriptorHeap + Bindless Textures)", state->width, state->height, SDL_WINDOW_RESIZABLE);
+    SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifdef __APPLE__
+    if (api == NRI_GRAPHICS_API_METAL)
+        winFlags |= SDL_WINDOW_METAL;
+#endif
+    state->window = SDL_CreateWindow("NoxRHI TexturedQuads (DescriptorHeap + Bindless Textures)", state->width, state->height, winFlags);
     if (!state->window)
     {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         return SDL_APP_FAILURE;
     }
+    SDL_GetWindowSizeInPixels(state->window, &state->width, &state->height);
 
     try
     {
@@ -258,7 +287,11 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
 #endif
         nri::DeviceDesc devDesc{};
         devDesc.api = api;
-        devDesc.window = getWindowHandle(state->window);
+#ifdef __APPLE__
+        devDesc.window = getWindowHandle(state->window, api, &state->metalView);
+#else
+        devDesc.window = getWindowHandle(state->window, api);
+#endif
         devDesc.enableValidation = kEnableValidation;
         devDesc.shaderCacheDir = "shader_cache_textured_quads";
         devDesc.logCallback = onNriLog;
@@ -464,6 +497,13 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
         state->resourceHeap.reset();
         state->swapchain.reset();
         state->device.reset();
+#ifdef __APPLE__
+        if (state->metalView)
+        {
+            SDL_Metal_DestroyView(state->metalView);
+            state->metalView = nullptr;
+        }
+#endif
         if (state->window)
             SDL_DestroyWindow(state->window);
 

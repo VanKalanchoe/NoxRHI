@@ -19,6 +19,7 @@ namespace nri
     using ViewportBounds = NriViewportBounds;
     using MemoryHeapStats = NriMemoryHeapStats;
     using SparsePageRange = NriSparsePageRange;
+    using DeviceFeatures = NriDeviceFeatures;
     using CommandBufferReset = NriCommandBufferReset;
     using LoadOp = NriLoadOp;
     using StoreOp = NriStoreOp;
@@ -798,6 +799,12 @@ namespace nri
         bool isMemoryBudgetSupported() const { return nriIsMemoryBudgetSupported(m_handle); }
         bool supportsSparseBuffers() const { return nriSupportsSparseBuffers(m_handle); }
         bool supportsMeshShaders() const { return nriSupportsMeshShaders(m_handle); }
+        DeviceFeatures getFeatures() const
+        {
+            DeviceFeatures features{};
+            nriGetDeviceFeatures(m_handle, &features);
+            return features;
+        }
         uint64_t getSparseBufferReserveLimit() const { return nriGetSparseBufferReserveLimit(m_handle); }
         TimelinePoint getSparseTimelinePoint() const
         {

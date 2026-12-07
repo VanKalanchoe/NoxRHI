@@ -27,6 +27,8 @@ int main(int argc, char** argv)
             api = NRI_GRAPHICS_API_VULKAN;
         else if (std::strcmp(argv[i], "--dx12") == 0 || std::strcmp(argv[i], "--d3d12") == 0)
             api = NRI_GRAPHICS_API_D3D12;
+        else if (std::strcmp(argv[i], "--metal") == 0 || std::strcmp(argv[i], "--mtl") == 0)
+            api = NRI_GRAPHICS_API_METAL;
     }
 
     try

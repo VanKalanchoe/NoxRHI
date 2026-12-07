@@ -192,18 +192,31 @@ namespace NRI
 
     Slang::ComPtr<slang::IModule> SlangCompiler::loadModule(const std::string& path, slang::IGlobalSession* globalSession, Slang::ComPtr<slang::ISession>& session)
     {
+        SlangCompileTarget targetFormat = SLANG_SPIRV;
+        const char* profileName = "spirv_1_6";
+        if (m_targetAPI == GraphicsAPI::D3D12)
+        {
+            targetFormat = SLANG_DXIL;
+            profileName = "sm_6_6";
+        }
+        else if (m_targetAPI == GraphicsAPI::Metal)
+        {
+            targetFormat = SLANG_METAL;
+            profileName = nullptr;
+        }
+
         auto slangTargets{
             std::to_array<slang::TargetDesc>({
                 {
-                    .format{m_targetAPI == GraphicsAPI::D3D12 ? SLANG_DXIL : SLANG_SPIRV},
-                    .profile{globalSession->findProfile(m_targetAPI == GraphicsAPI::D3D12 ? "sm_6_6" : "spirv_1_6")}
+                    .format{targetFormat},
+                    .profile{profileName ? globalSession->findProfile(profileName) : SLANG_PROFILE_UNKNOWN}
                 }
             })
         };
 
         std::vector<slang::CompilerOptionEntry> slangOptions;
         slangOptions.push_back({ slang::CompilerOptionName::GLSLForceScalarLayout, { slang::CompilerOptionValueKind::Int, 1 } });
-        if (m_targetAPI != GraphicsAPI::D3D12)
+        if (m_targetAPI == GraphicsAPI::Vulkan)
         {
             slangOptions.push_back({
                 slang::CompilerOptionName::MacroDefine,
@@ -217,6 +230,17 @@ namespace NRI
             slangOptions.push_back({ slang::CompilerOptionName::VulkanUseEntryPointName, { slang::CompilerOptionValueKind::Int, 1 } });
             slangOptions.push_back({ slang::CompilerOptionName::Capability, { slang::CompilerOptionValueKind::Int, globalSession->findCapability("spvDescriptorHeapEXT") } });
             slangOptions.push_back({ slang::CompilerOptionName::Capability, { slang::CompilerOptionValueKind::Int, globalSession->findCapability("spvRayQueryKHR") } });
+        }
+        else if (m_targetAPI == GraphicsAPI::Metal)
+        {
+            slangOptions.push_back({
+                slang::CompilerOptionName::MacroDefine,
+                {
+                    .kind = slang::CompilerOptionValueKind::String,
+                    .stringValue0 = "NOX_METAL",
+                    .stringValue1 = "1"
+                }
+            });
         }
         else
         {
@@ -391,7 +415,30 @@ namespace NRI
                                   "inside 16-byte rows.", entryName, path, difference);
             }
 
+            SlangUInt threadGroupSize[3] = { 1, 1, 1 };
+            if (m_targetAPI == GraphicsAPI::Metal)
+            {
+                if (slang::ProgramLayout* layout = linked->getLayout(0))
+                {
+                    if (slang::EntryPointReflection* reflection = layout->getEntryPointByIndex(0))
+                        reflection->getComputeThreadGroupSize(3, threadGroupSize);
+                }
+            }
+
             result = linked->getEntryPointCode(0, 0, targetCode.writeRef(), targetDiagnostics.writeRef());
+            if (SLANG_SUCCEEDED(result) && targetCode && m_targetAPI == GraphicsAPI::Metal)
+            {
+                const std::string header = "// NOX_NUMTHREADS " + std::to_string(std::max<SlangUInt>(threadGroupSize[0], 1)) + " " +
+                                           std::to_string(std::max<SlangUInt>(threadGroupSize[1], 1)) + " " +
+                                           std::to_string(std::max<SlangUInt>(threadGroupSize[2], 1)) + "\n";
+                const char* dataPtr = static_cast<const char*>(targetCode->getBufferPointer());
+                const size_t dataSize = targetCode->getBufferSize();
+                std::vector<char> out;
+                out.reserve(header.size() + dataSize);
+                out.insert(out.end(), header.begin(), header.end());
+                out.insert(out.end(), dataPtr, dataPtr + dataSize);
+                return out;
+            }
         }
         else
         {
@@ -453,7 +500,7 @@ namespace NRI
         std::vector<std::pair<std::string, std::vector<char>>> codes;
         codes.reserve(size_t(std::max<SlangInt32>(count, 0)));
 
-        if (m_targetAPI == GraphicsAPI::D3D12)
+        if (m_targetAPI == GraphicsAPI::D3D12 || m_targetAPI == GraphicsAPI::Metal)
         {
             for (SlangInt32 i = 0; i < count; ++i)
             {
@@ -476,9 +523,12 @@ namespace NRI
                 slang::EntryPointReflection* reflection = layout ? layout->getEntryPointByIndex(0) : nullptr;
                 const std::string name = reflection && reflection->getName() ? reflection->getName() : std::string();
 
-                if (const std::string difference = CheckPushLayoutMatchesScalar(singleLinked.get()); !difference.empty())
-                    NRI_LOG_ERROR("Push data of '{}' ({}) differs between the APIs: {}. Keep structs out of push data (a uint64_t reference "
-                                  "with a property, see nox_gpu.slang) and keep vectors inside 16-byte rows.", name, path, difference);
+                if (m_targetAPI == GraphicsAPI::D3D12)
+                {
+                    if (const std::string difference = CheckPushLayoutMatchesScalar(singleLinked.get()); !difference.empty())
+                        NRI_LOG_ERROR("Push data of '{}' ({}) differs between the APIs: {}. Keep structs out of push data (a uint64_t reference "
+                                      "with a property, see nox_gpu.slang) and keep vectors inside 16-byte rows.", name, path, difference);
+                }
 
                 Slang::ComPtr<slang::IBlob> code;
                 diagnostics = nullptr;
@@ -489,7 +539,24 @@ namespace NRI
                 if (diagnostics)
                     NRI_LOG_WARN("Slang target-code diagnostics ({}:{}): {}", path, name, static_cast<const char*>(diagnostics->getBufferPointer()));
                 const char* bytes = static_cast<const char*>(code->getBufferPointer());
-                codes.emplace_back(name, std::vector<char>(bytes, bytes + code->getBufferSize()));
+                if (m_targetAPI == GraphicsAPI::Metal)
+                {
+                    SlangUInt threadGroupSize[3] = { 1, 1, 1 };
+                    if (reflection)
+                        reflection->getComputeThreadGroupSize(3, threadGroupSize);
+                    const std::string header = "// NOX_NUMTHREADS " + std::to_string(std::max<SlangUInt>(threadGroupSize[0], 1)) + " " +
+                                               std::to_string(std::max<SlangUInt>(threadGroupSize[1], 1)) + " " +
+                                               std::to_string(std::max<SlangUInt>(threadGroupSize[2], 1)) + "\n";
+                    std::vector<char> out;
+                    out.reserve(header.size() + code->getBufferSize());
+                    out.insert(out.end(), header.begin(), header.end());
+                    out.insert(out.end(), bytes, bytes + code->getBufferSize());
+                    codes.emplace_back(name, std::move(out));
+                }
+                else
+                {
+                    codes.emplace_back(name, std::vector<char>(bytes, bytes + code->getBufferSize()));
+                }
             }
             return codes;
         }

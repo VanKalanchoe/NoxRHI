@@ -1,15 +1,14 @@
-// nox_gpu.slang -- one shader source for Vulkan and Direct3D 12 with NoxRHI.
+// nox_gpu.slang -- one shader source for Vulkan, Direct3D 12, and Metal 4 with NoxRHI.
 //
-// NoxRHI's Slang compiler defines NOX_VULKAN for SPIR-V and NOX_DX12 for DXIL. Everything that differs between the two is in this file,
-// so a shader that includes it has no #ifdefs of its own:
+// NoxRHI's Slang compiler defines NOX_VULKAN for SPIR-V, NOX_DX12 for DXIL, and NOX_METAL for MSL. Everything that differs between
+// the backends is in this file, so a shader that includes it has no #ifdefs of its own:
 //
-//   buffers   Vulkan reaches them by device address (pointers, "BDA"); D3D12 has no pointers in shaders, so it reaches them through
-//             bindless descriptors (ByteAddressBuffer / RWByteAddressBuffer handles). BufferRef<T> / RWBufferRef<T> hold either, in 64 bits.
-//             The host fills them with nox::BufferRefs (ExampleApp.h): the address on Vulkan, a descriptor slot on D3D12.
-//   TLAS      by address on Vulkan, by descriptor on D3D12 (registerAccelerationStructure): LoadTlas.
-//   textures  bindless handles on both (no difference): Tex2D, RWTex2D, Sampler.
-//   8-bit     DXIL has no 8-bit types: read bytes out of 32-bit words with LoadByte (the same code on Vulkan).
-//   non-uniform texture indices: SampleNonUniform (see there: Slang drops NonUniform for Vulkan descriptor heaps).
+//   buffers   Vulkan and Metal reach them by 64-bit GPU address (pointers); D3D12 reaches them through bindless descriptors
+//             (ByteAddressBuffer / RWByteAddressBuffer handles). BufferRef<T> / RWBufferRef<T> hold either, in 64 bits.
+//   TLAS      by address on Vulkan, by descriptor slot on D3D12 and Metal (registerAccelerationStructure): LoadTlas.
+//   textures  bindless handles on Vulkan/D3D12, Tier 2 Argument Buffer slots on Metal: Tex2D, RWTex2D, Sampler.
+//   8-bit     DXIL has no 8-bit types: read bytes out of 32-bit words with LoadByte (the same code on all backends).
+//   non-uniform texture indices: SampleNonUniform.
 //
 // Struct layout: Vulkan uses scalar layout (NoxRHI forces it), D3D12's ByteAddressBuffer.Load<T> uses C-like layout -- the same for
 // structs of 32-bit scalars and vectors. Keep 64-bit members 8-byte aligned and use float4 rather than float3 in arrays of structs;
@@ -28,7 +27,29 @@
 //
 // Scalars and vectors in push data follow the same rule as constant buffers: a vector must not cross a 16-byte boundary on D3D12.
 
-// A read-only buffer of T (D3D12: an SRV from registerBuffer).
+#ifdef NOX_METAL
+// Metal 4 bindless argument tables (Tier 2 Argument Buffers):
+//   buffer(0) = g_NoxResourceHeap (MTLResourceID arrays for sampled textures, storage textures, and TLAS)
+//   buffer(1) = g_NoxSamplerHeap  (MTLResourceID array for samplers)
+//   buffer(2) = EntryPointParams  (push data)
+struct NoxMetalResourceHeap
+{
+    Texture2D<float4> textures[4096];
+    RWTexture2D<float4> rwTextures[4096];
+    RWTexture2D<int> rwTexturesInt[4096];
+    RaytracingAccelerationStructure tlases[64];
+};
+
+struct NoxMetalSamplerHeap
+{
+    SamplerState samplers[256];
+};
+
+ParameterBlock<NoxMetalResourceHeap> g_NoxResourceHeap;
+ParameterBlock<NoxMetalSamplerHeap> g_NoxSamplerHeap;
+#endif
+
+// A read-only buffer of T (D3D12: an SRV from registerBuffer; Vulkan/Metal: 64-bit GPU address).
 struct BufferRef<T>
 {
     uint64_t handle;
@@ -37,7 +58,7 @@ struct BufferRef<T>
 
     T Load(uint index)
     {
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
         return ((T*)handle)[index];
 #else
         return ByteAddressBuffer.Handle(uint2(uint(handle), 0)).Load<T>(index * sizeof(T));
@@ -47,7 +68,7 @@ struct BufferRef<T>
     __subscript(uint index)->T { get { return Load(index); } }
 };
 
-// A read-write buffer of T (D3D12: a UAV from registerStorageBuffer).
+// A read-write buffer of T (D3D12: a UAV from registerStorageBuffer; Vulkan/Metal: 64-bit GPU address).
 struct RWBufferRef<T>
 {
     uint64_t handle;
@@ -56,7 +77,7 @@ struct RWBufferRef<T>
 
     T Load(uint index)
     {
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
         return ((T*)handle)[index];
 #else
         return RWByteAddressBuffer.Handle(uint2(uint(handle), 0)).Load<T>(index * sizeof(T));
@@ -65,7 +86,7 @@ struct RWBufferRef<T>
 
     void Store(uint index, T value)
     {
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
         ((T*)handle)[index] = value;
 #else
         RWByteAddressBuffer.Handle(uint2(uint(handle), 0)).Store<T>(index * sizeof(T), value);
@@ -77,7 +98,7 @@ struct RWBufferRef<T>
 uint AtomicAdd(RWBufferRef<uint> buffer, uint index, uint value)
 {
     uint previous = 0;
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
     InterlockedAdd(((uint*)buffer.handle)[index], value, previous);
 #else
     RWByteAddressBuffer.Handle(uint2(uint(buffer.handle), 0)).InterlockedAdd(index * 4, value, previous);
@@ -89,7 +110,7 @@ uint AtomicAdd(RWBufferRef<uint> buffer, uint index, uint value)
 uint AtomicCompareExchange(RWBufferRef<uint> buffer, uint index, uint compare, uint value)
 {
     uint previous = 0;
-#ifdef NOX_VULKAN
+#if defined(NOX_VULKAN) || defined(NOX_METAL)
     InterlockedCompareExchange(((uint*)buffer.handle)[index], compare, value, previous);
 #else
     RWByteAddressBuffer.Handle(uint2(uint(buffer.handle), 0)).InterlockedCompareExchange(index * 4, compare, value, previous);
@@ -111,7 +132,11 @@ uint AtomicCompareExchange(RWBufferRef<uint> buffer, uint index, uint compare, u
 #endif
 void NoxCheckFailed(uint line, uint a, uint b)
 {
+#ifdef NOX_METAL
+    RWTexture2D<int> report = g_NoxResourceHeap.rwTexturesInt[NOX_CHECKS_SLOT];
+#else
     RWTexture2D<int> report = RWTexture2D<int>.Handle(uint2(NOX_CHECKS_SLOT, 0));
+#endif
     int previous;
     InterlockedAdd(report[uint2(0, 0)], 1, previous);
     int first;
@@ -149,6 +174,8 @@ RaytracingAccelerationStructure LoadTlas(uint64_t handle)
 {
 #ifdef NOX_VULKAN
     return RaytracingAccelerationStructure(handle);
+#elif defined(NOX_METAL)
+    return g_NoxResourceHeap.tlases[uint(handle)];
 #else
     return RaytracingAccelerationStructure.Handle(uint2(uint(handle), 0));
 #endif
@@ -179,13 +206,21 @@ float4 SampleNonUniform(uint slot, SamplerState samplerState, float2 uv)
         }
     }
     return result;
+#elif defined(NOX_METAL)
+    return g_NoxResourceHeap.textures[slot].Sample(samplerState, uv);
 #else
     return Texture2D.Handle(uint2(NonUniformResourceIndex(slot), 0)).Sample(samplerState, uv);
 #endif
 }
 
-// Bindless textures and samplers: the same on both APIs. `slot` is the texture's descriptor slot plus the heap's image offset
+// Bindless textures and samplers: the same on all APIs. `slot` is the texture's descriptor slot plus the heap's image offset
 // (DescriptorHeap::getImageHeapIndexOffset, added on the host); storage slots come from registerStorageTextureMip.
+#ifdef NOX_METAL
+Texture2D Tex2D(uint slot) { return g_NoxResourceHeap.textures[slot]; }
+RWTexture2D<float4> RWTex2D(uint slot) { return g_NoxResourceHeap.rwTextures[slot]; }
+SamplerState Sampler(uint slot) { return g_NoxSamplerHeap.samplers[slot]; }
+#else
 Texture2D Tex2D(uint slot) { return Texture2D.Handle(uint2(slot, 0)); }
 RWTexture2D<float4> RWTex2D(uint slot) { return RWTexture2D<float4>.Handle(uint2(slot, 0)); }
 SamplerState Sampler(uint slot) { return SamplerState.Handle(uint2(slot, 0)); }
+#endif

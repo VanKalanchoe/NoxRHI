@@ -301,6 +301,29 @@ bool NRI_CALL nriSupportsMeshShaders(NriDevice device)
     return device && device->impl ? device->impl->supportsMeshShaders() : false;
 }
 
+void NRI_CALL nriGetDeviceFeatures(NriDevice device, NriDeviceFeatures* outFeatures)
+{
+    if (!outFeatures)
+        return;
+    *outFeatures = {};
+    if (!device || !device->impl)
+        return;
+    const NRI::DeviceFeatures f = device->impl->getFeatures();
+    outFeatures->rayQuery = f.rayQuery;
+    outFeatures->rayTracingPipelines = f.rayTracingPipelines;
+    outFeatures->hardwareRayTracing = f.hardwareRayTracing;
+    outFeatures->meshShaders = f.meshShaders;
+    outFeatures->sparseBuffers = f.sparseBuffers;
+    outFeatures->multiDrawIndirectCount = f.multiDrawIndirectCount;
+    outFeatures->timestampQueries = f.timestampQueries;
+    outFeatures->passBoundaryTimestampsOnly = f.passBoundaryTimestampsOnly;
+    outFeatures->unifiedMemory = f.unifiedMemory;
+    outFeatures->shaderFloat16 = f.shaderFloat16;
+    outFeatures->shaderInt64 = f.shaderInt64;
+    outFeatures->waveSize = f.waveSize;
+    outFeatures->maxPushDataSize = f.maxPushDataSize;
+}
+
 bool NRI_CALL nriSupportsSparseBuffers(NriDevice device)
 {
     return device && device->impl ? device->impl->supportsSparseBuffers() : false;
@@ -2173,7 +2196,11 @@ bool NRI_CALL nriIsStreamlineInitialized(NriDevice device)
 
 bool NRI_CALL nriIsUpscalerSupported(NriDevice device, NriUpscalerType type)
 {
-    auto* slCtx = (device && device->impl) ? device->impl->getStreamlineContext() : nullptr;
+    if (!device || !device->impl)
+        return false;
+    if (NRI::isMetalFXType(type))
+        return NRI::isMetalFXUpscalerSupported(*device->impl, type);
+    auto* slCtx = device->impl->getStreamlineContext();
     return slCtx ? slCtx->isUpscalerSupported(type) : false;
 }
 
