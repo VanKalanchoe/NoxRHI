@@ -71,7 +71,7 @@ namespace NRI
         m_layer = NS::RetainPtr(resolvedLayer);
         m_layer->setDevice(m_device.getNativeDevice());
         m_layer->setPixelFormat(m_pixelFormat);
-        m_layer->setFramebufferOnly(false);
+        m_layer->setFramebufferOnly(true);
         m_layer->setDisplaySyncEnabled(desc.VSync);
         m_layer->setMaximumDrawableCount(3);
         m_layer->setAllowsNextDrawableTimeout(true);

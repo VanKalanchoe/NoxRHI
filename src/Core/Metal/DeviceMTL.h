@@ -20,7 +20,11 @@ namespace NRI
         MTL4::CommandQueue* getNativeQueue() const { return m_commandQueue.get(); }
         MTL::CommandQueue* getLegacyRtQueue() const { return m_legacyRtQueue.get(); }
         MTL4::Compiler* getNativeCompiler() const { return m_compiler.get(); }
+        IRRootSignature* getGlobalRootSignature() const { return m_globalRootSignature; }
         MTL::ResidencySet* getGlobalResidencySet() const { return m_residencySet.get(); }
+        MTL::LogState* getLogState() const { return m_logState.get(); }
+        MTL4::CommandBufferOptions* getCommandBufferOptions() const { return m_cmdBufferOptions.get(); }
+        MTL4::CommitOptions* getCommitOptions() const { return m_commitOptions.get(); }
         void* getPrimaryMetalLayer() const { return m_primaryMetalLayer; }
         bool supportsMetal4RayTracing() const { return m_supportsMetal4RayTracing; }
         bool supportsMeshIndirectCommandBuffers() const { return m_supportsMeshIcb; }
@@ -46,6 +50,9 @@ namespace NRI
 
         std::unique_ptr<Swapchain> createSwapchain(const SwapchainDesc& desc) override;
         std::unique_ptr<Pipeline> createPipeline(const PipelineDesc& desc, ShaderCompiler& compiler) override;
+        void precompileShaderModules(const std::vector<std::string>& sources, ShaderCompiler& compiler) override;
+        bool compileShaderModules(const std::vector<std::string>& sources, ShaderCompiler& compiler) override;
+        void finishPipelineBuilds() override;
         std::unique_ptr<CommandAllocator> createCommandAllocator(CommandBufferReset resetMode, QueueType queue = QueueType::Graphics) override;
         std::unique_ptr<TimelineSemaphore> createTimelineSemaphore(uint64_t initialValue = 0) override;
         bool hasDedicatedTransferQueue() const override { return false; }
@@ -88,7 +95,11 @@ namespace NRI
         NS::SharedPtr<MTL4::CommandQueue> m_commandQueue;
         NS::SharedPtr<MTL::CommandQueue> m_legacyRtQueue;
         NS::SharedPtr<MTL4::Compiler> m_compiler;
+        IRRootSignature* m_globalRootSignature = nullptr;
         NS::SharedPtr<MTL::ResidencySet> m_residencySet;
+        NS::SharedPtr<MTL::LogState> m_logState;
+        NS::SharedPtr<MTL4::CommandBufferOptions> m_cmdBufferOptions;
+        NS::SharedPtr<MTL4::CommitOptions> m_commitOptions;
         void* m_primaryMetalLayer = nullptr;
         bool m_supportsMetal4RayTracing = false;
         bool m_supportsMeshIcb = false;

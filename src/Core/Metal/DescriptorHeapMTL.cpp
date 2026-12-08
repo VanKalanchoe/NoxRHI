@@ -16,18 +16,30 @@ namespace NRI
     {
         ScopedAutoreleasePool pool;
 
-        m_bufferSize = (m_type == DescriptorHeapType::Resource) ? sizeof(ResourceHeapLayout) : sizeof(SamplerHeapLayout);
-        m_buffer = NS::TransferPtr(m_device.getNativeDevice()->newBuffer(static_cast<NS::UInteger>(m_bufferSize), MTL::ResourceStorageModeShared));
+        if (m_type == DescriptorHeapType::Resource)
+        {
+            m_numDescriptors = desc.maxImageDescriptors + desc.maxBufferDescriptors;
+            if (m_numDescriptors == 0)
+                m_numDescriptors = 65536;
+        }
+        else
+        {
+            m_numDescriptors = std::max(desc.maxSamplerDescriptors, 2048u);
+        }
+
+        m_bufferSize = static_cast<uint64_t>(m_numDescriptors) * sizeof(IRDescriptorTableEntry);
+        m_buffer = NS::TransferPtr(m_device.getNativeDevice()->newBuffer(
+            static_cast<NS::UInteger>(m_bufferSize), MTL::ResourceStorageModeShared));
         if (!m_buffer)
-            throw std::runtime_error("Metal 4: failed to allocate descriptor heap argument buffer.");
+            throw std::runtime_error("Metal 4: failed to allocate descriptor heap buffer.");
 
         std::memset(m_buffer->contents(), 0, static_cast<size_t>(m_bufferSize));
         m_device.addResidentAllocation(m_buffer.get());
 
-        if (m_type == DescriptorHeapType::Sampler)
+        if (m_type == DescriptorHeapType::Sampler && !desc.samplers.empty())
         {
-            auto* layout = static_cast<SamplerHeapLayout*>(m_buffer->contents());
-            const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(desc.samplers.size()), kMaxSamplers);
+            auto* entries = static_cast<IRDescriptorTableEntry*>(m_buffer->contents());
+            const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(desc.samplers.size()), m_numDescriptors);
             m_samplers.reserve(count);
             for (uint32_t i = 0; i < count; ++i)
             {
@@ -50,9 +62,10 @@ namespace NRI
                 if (!sampler)
                     throw std::runtime_error("Metal 4: failed to create MTL::SamplerState.");
 
-                layout->samplers[i] = sampler->gpuResourceID();
+                IRDescriptorTableSetSampler(&entries[i], sampler.get(), s.mipLodBias);
                 m_samplers.push_back(std::move(sampler));
             }
+            m_nextFreeSlot = count;
         }
     }
 
@@ -71,91 +84,45 @@ namespace NRI
         });
     }
 
-    uint32_t DescriptorHeapMTL::allocateTextureSlot()
+    uint32_t DescriptorHeapMTL::allocateSlot()
     {
-        if (!m_freeTextureSlots.empty())
+        if (!m_freeSlots.empty())
         {
-            const uint32_t slot = m_freeTextureSlots.back();
-            m_freeTextureSlots.pop_back();
+            const uint32_t slot = m_freeSlots.back();
+            m_freeSlots.pop_back();
             return slot;
         }
-        if (m_nextTextureSlot >= kMaxTextures)
-            throw std::runtime_error("Metal 4: resource descriptor heap exceeded 4096 texture slots.");
-        return m_nextTextureSlot++;
+        if (m_nextFreeSlot < m_numDescriptors)
+            return m_nextFreeSlot++;
+        throw std::runtime_error("Metal 4: descriptor heap exhausted (" + std::to_string(m_numDescriptors) + " slots).");
     }
 
-    uint32_t DescriptorHeapMTL::allocateBufferSlot()
+    void DescriptorHeapMTL::freeSlot(uint32_t slot)
     {
-        if (!m_freeBufferSlots.empty())
+        if (slot < m_numDescriptors)
         {
-            const uint32_t slot = m_freeBufferSlots.back();
-            m_freeBufferSlots.pop_back();
-            return slot;
-        }
-        return m_nextBufferSlot++;
-    }
-
-    namespace
-    {
-        void writeTextureSlot(DescriptorHeapMTL::ResourceHeapLayout* layout, uint32_t slot, TextureMTL& texMtl, MTL::Texture* nativeTex, MTL::Texture* storageView)
-        {
-            const MTL::ResourceID id = nativeTex->gpuResourceID();
-            const MTL::ResourceID rwId = storageView ? storageView->gpuResourceID() : id;
-            const MTL::TextureType type = nativeTex->textureType();
-
-            if (type == MTL::TextureTypeCube || type == MTL::TextureTypeCubeArray)
-            {
-                layout->texturesCube[slot] = id;
-                layout->textures2DArray[slot] = rwId;
-                layout->rwTextures2DArray[slot] = rwId;
-                layout->rwTextures2DArrayFloat[slot] = rwId;
-            }
-            else if (type == MTL::TextureType2DArray)
-            {
-                layout->textures2DArray[slot] = id;
-                layout->rwTextures2DArray[slot] = rwId;
-                layout->rwTextures2DArrayFloat[slot] = rwId;
-            }
-            else if (type == MTL::TextureType3D)
-            {
-                layout->textures3D[slot] = id;
-                layout->rwTextures3D[slot] = rwId;
-            }
-            else
-            {
-                layout->textures[slot] = id;
-                layout->texturesFloat[slot] = id;
-                layout->texturesFloat2[slot] = id;
-                layout->texturesUint2[slot] = id;
-                layout->texturesUint4[slot] = id;
-                layout->texturesInt4[slot] = id;
-                layout->rwTextures[slot] = rwId;
-                layout->rwTexturesInt[slot] = rwId;
-                layout->rwTexturesFloat[slot] = rwId;
-                layout->rwTexturesFloat2[slot] = rwId;
-                layout->rwTexturesUint2[slot] = rwId;
-                layout->rwTexturesUint4[slot] = rwId;
-            }
-            (void)texMtl;
+            auto* entries = static_cast<IRDescriptorTableEntry*>(m_buffer->contents());
+            std::memset(&entries[slot], 0, sizeof(IRDescriptorTableEntry));
+            m_freeSlots.push_back(slot);
         }
     }
 
-    void DescriptorHeapMTL::registerTexture(Texture& texture, TextureUsage /*usageOverride*/)
+    void DescriptorHeapMTL::registerTexture(Texture& texture, TextureUsage usageOverride)
     {
         if (m_type != DescriptorHeapType::Resource)
             return;
         auto& texMtl = static_cast<TextureMTL&>(texture);
+        const TextureUsage effectiveUsage = (usageOverride != TextureUsage::Default) ? usageOverride : texMtl.getUsage();
+        const bool forStorage = (effectiveUsage == TextureUsage::Storage);
+
+        MTL::Texture* view = texMtl.getIRDescriptorView(forStorage, forStorage ? 0u : ~0u);
+
         std::lock_guard lock(m_mutex);
-        uint32_t slot = texMtl.GetDescriptorIndexSlot();
-        if (slot == ~0u || slot >= kMaxTextures)
-        {
-            slot = allocateTextureSlot();
-            texMtl.setDescriptorSlot(slot);
-        }
-        MTL::Texture* nativeTex = texMtl.getNativeTexture();
-        MTL::Texture* storageView = texMtl.isCubeMap() ? texMtl.getStorageMipView(0) : nativeTex;
-        auto* layout = static_cast<ResourceHeapLayout*>(m_buffer->contents());
-        writeTextureSlot(layout, slot, texMtl, nativeTex, storageView);
+        const uint32_t slot = allocateSlot();
+        auto* entries = static_cast<IRDescriptorTableEntry*>(m_buffer->contents());
+        if (view)
+            IRDescriptorTableSetTexture(&entries[slot], view, 0.0f, 0u);
+        texMtl.setDescriptorSlot(slot);
     }
 
     uint32_t DescriptorHeapMTL::registerStorageTextureMip(Texture& texture, uint32_t mipLevel)
@@ -163,47 +130,46 @@ namespace NRI
         if (m_type != DescriptorHeapType::Resource)
             return 0;
         auto& texMtl = static_cast<TextureMTL&>(texture);
-        MTL::Texture* view = texMtl.getStorageMipView(mipLevel);
+        MTL::Texture* view = texMtl.getIRDescriptorView(true, mipLevel);
+
         std::lock_guard lock(m_mutex);
-        const uint32_t slot = allocateTextureSlot();
-        auto* layout = static_cast<ResourceHeapLayout*>(m_buffer->contents());
-        writeTextureSlot(layout, slot, texMtl, view, view);
+        const uint32_t slot = allocateSlot();
+        auto* entries = static_cast<IRDescriptorTableEntry*>(m_buffer->contents());
+        if (view)
+            IRDescriptorTableSetTexture(&entries[slot], view, 0.0f, 0u);
         return slot;
     }
 
     void DescriptorHeapMTL::unregisterTexture(uint32_t slot)
     {
-        if (m_type != DescriptorHeapType::Resource || slot >= kMaxTextures)
+        if (m_type != DescriptorHeapType::Resource || slot == ~0u)
             return;
         std::lock_guard lock(m_mutex);
-        auto* layout = static_cast<ResourceHeapLayout*>(m_buffer->contents());
-        const MTL::ResourceID zero{ 0 };
-        layout->textures[slot] = zero;
-        layout->rwTextures[slot] = zero;
-        layout->rwTexturesInt[slot] = zero;
-        layout->texturesCube[slot] = zero;
-        layout->textures2DArray[slot] = zero;
-        layout->textures3D[slot] = zero;
-        layout->texturesFloat[slot] = zero;
-        layout->texturesFloat2[slot] = zero;
-        layout->texturesUint2[slot] = zero;
-        layout->texturesUint4[slot] = zero;
-        layout->texturesInt4[slot] = zero;
-        layout->rwTexturesFloat[slot] = zero;
-        layout->rwTexturesFloat2[slot] = zero;
-        layout->rwTexturesUint2[slot] = zero;
-        layout->rwTexturesUint4[slot] = zero;
-        layout->rwTextures2DArray[slot] = zero;
-        layout->rwTextures2DArrayFloat[slot] = zero;
-        layout->rwTextures3D[slot] = zero;
-        m_freeTextureSlots.push_back(slot);
+        freeSlot(slot);
     }
 
-    uint32_t DescriptorHeapMTL::registerBuffer(Buffer& /*buffer*/, uint64_t /*size*/)
+    uint32_t DescriptorHeapMTL::registerBuffer(Buffer& buffer, uint64_t size)
     {
-        // Metal shaders read/write buffers directly via 64-bit MTL::Buffer::gpuAddress pointers.
+        if (m_type != DescriptorHeapType::Resource)
+            return 0;
+        auto& bufMtl = static_cast<BufferMTL&>(buffer);
+        MTL::Buffer* nativeBuf = bufMtl.getNativeBuffer();
+
         std::lock_guard lock(m_mutex);
-        return allocateBufferSlot();
+        const uint32_t slot = allocateSlot();
+        if (nativeBuf)
+        {
+            IRBufferView bv{};
+            bv.buffer = nativeBuf;
+            bv.bufferOffset = 0;
+            bv.bufferSize = size > 0 ? size : bufMtl.getSize();
+            bv.textureBufferView = nullptr;
+            bv.textureViewOffsetInElements = 0;
+            bv.typedBuffer = false;
+            auto* entries = static_cast<IRDescriptorTableEntry*>(m_buffer->contents());
+            IRDescriptorTableSetBufferView(&entries[slot], &bv);
+        }
+        return slot;
     }
 
     uint32_t DescriptorHeapMTL::registerStorageBuffer(Buffer& buffer, uint64_t size)
@@ -213,8 +179,10 @@ namespace NRI
 
     void DescriptorHeapMTL::unregisterBuffer(uint32_t slot)
     {
+        if (m_type != DescriptorHeapType::Resource || slot == ~0u)
+            return;
         std::lock_guard lock(m_mutex);
-        m_freeBufferSlots.push_back(slot);
+        freeSlot(slot);
     }
 
     uint32_t DescriptorHeapMTL::registerAccelerationStructure(AccelerationStructure& as, uint32_t slot)
@@ -222,14 +190,15 @@ namespace NRI
         if (m_type != DescriptorHeapType::Resource)
             return 0;
         auto& asMtl = static_cast<AccelerationStructureMTL&>(as);
+        const uint64_t headerAddr = asMtl.getIRHeaderGpuAddress();
+
         std::lock_guard lock(m_mutex);
-        if (slot == ~0u)
-            slot = m_nextTlasSlot++;
-        if (slot >= kMaxTlases)
-            throw std::runtime_error("Metal 4: TLAS descriptor slot exceeds 64.");
-        auto* layout = static_cast<ResourceHeapLayout*>(m_buffer->contents());
-        layout->tlases[slot] = asMtl.getNativeAS()->gpuResourceID();
-        return slot;
+        const uint32_t assignedSlot = (slot != ~0u) ? slot : allocateSlot();
+        if (assignedSlot >= m_numDescriptors)
+            throw std::runtime_error("Metal 4: TLAS descriptor slot exceeds heap capacity.");
+        auto* entries = static_cast<IRDescriptorTableEntry*>(m_buffer->contents());
+        IRDescriptorTableSetAccelerationStructure(&entries[assignedSlot], headerAddr);
+        return assignedSlot;
     }
 
     uint64_t DescriptorHeapMTL::getGPUAddress() const

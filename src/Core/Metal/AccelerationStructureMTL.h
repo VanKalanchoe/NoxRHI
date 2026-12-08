@@ -19,6 +19,7 @@ namespace NRI
         Buffer* getBuffer() const override { return m_storageBuffer; }
 
         MTL::AccelerationStructure* getNativeAS() const { return m_as.get(); }
+        uint64_t getIRHeaderGpuAddress() const;
 
         static NS::SharedPtr<MTL4::AccelerationStructureDescriptor> buildMTL4Descriptor(
             DeviceMTL& device,
@@ -38,5 +39,6 @@ namespace NRI
         Buffer* m_storageBuffer = nullptr;
         uint64_t m_size = 0;
         NS::SharedPtr<MTL::AccelerationStructure> m_as;
+        NS::SharedPtr<MTL::Buffer> m_irHeaderBuffer;
     };
 }

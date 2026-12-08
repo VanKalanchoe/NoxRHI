@@ -10,44 +10,11 @@ namespace NRI
 {
     class DeviceMTL;
 
-    // Matches nox_gpu.slang's NoxMetalResourceHeap and NoxMetalSamplerHeap layouts (Tier 2 Argument Buffers).
+    // Flat bindless descriptor heaps using Apple Metal Shader Converter's IRDescriptorTableEntry layout,
+    // matching DescriptorHeapD3D12's SM 6.6 ResourceDescriptorHeap / SamplerDescriptorHeap 1-to-1.
     class DescriptorHeapMTL final : public DescriptorHeap
     {
     public:
-        static constexpr uint32_t kMaxTextures = 4096;
-        static constexpr uint32_t kMaxTlases = 64;
-        static constexpr uint32_t kMaxSamplers = 256;
-
-        // First 4 fields MUST remain in this exact order/size for shaders that only declare the core 4-field layout.
-        struct ResourceHeapLayout
-        {
-            MTL::ResourceID textures[kMaxTextures];           // Texture2D<float4>
-            MTL::ResourceID rwTextures[kMaxTextures];         // RWTexture2D<float4>
-            MTL::ResourceID rwTexturesInt[kMaxTextures];      // RWTexture2D<int>
-            MTL::ResourceID tlases[kMaxTlases];               // RaytracingAccelerationStructure
-            // Extended bindless texture views:
-            MTL::ResourceID texturesCube[kMaxTextures];       // TextureCube<float4>
-            MTL::ResourceID textures2DArray[kMaxTextures];    // Texture2DArray<float4>
-            MTL::ResourceID textures3D[kMaxTextures];         // Texture3D<float4>
-            MTL::ResourceID texturesFloat[kMaxTextures];      // Texture2D<float>
-            MTL::ResourceID texturesFloat2[kMaxTextures];     // Texture2D<float2>
-            MTL::ResourceID texturesUint2[kMaxTextures];      // Texture2D<uint2>
-            MTL::ResourceID texturesUint4[kMaxTextures];      // Texture2D<uint4>
-            MTL::ResourceID texturesInt4[kMaxTextures];       // Texture2D<int4>
-            MTL::ResourceID rwTexturesFloat[kMaxTextures];    // RWTexture2D<float>
-            MTL::ResourceID rwTexturesFloat2[kMaxTextures];   // RWTexture2D<float2>
-            MTL::ResourceID rwTexturesUint2[kMaxTextures];    // RWTexture2D<uint2>
-            MTL::ResourceID rwTexturesUint4[kMaxTextures];    // RWTexture2D<uint4>
-            MTL::ResourceID rwTextures2DArray[kMaxTextures];  // RWTexture2DArray<float4> (includes cubemap 2DArray views)
-            MTL::ResourceID rwTextures2DArrayFloat[kMaxTextures]; // RWTexture2DArray<float>
-            MTL::ResourceID rwTextures3D[kMaxTextures];       // RWTexture3D<float4>
-        };
-
-        struct SamplerHeapLayout
-        {
-            MTL::ResourceID samplers[kMaxSamplers];
-        };
-
         DescriptorHeapMTL(DeviceMTL& device, const DescriptorHeapDesc& desc);
         ~DescriptorHeapMTL() override;
 
@@ -69,20 +36,18 @@ namespace NRI
         MTL::Buffer* getNativeBuffer() const { return m_buffer.get(); }
 
     private:
-        uint32_t allocateTextureSlot();
-        uint32_t allocateBufferSlot();
+        uint32_t allocateSlot();
+        void freeSlot(uint32_t slot);
 
         DeviceMTL& m_device;
         DescriptorHeapType m_type = DescriptorHeapType::Resource;
+        uint32_t m_numDescriptors = 0;
         NS::SharedPtr<MTL::Buffer> m_buffer;
         uint64_t m_bufferSize = 0;
 
         std::mutex m_mutex;
-        uint32_t m_nextTextureSlot = 0;
-        std::vector<uint32_t> m_freeTextureSlots;
-        uint32_t m_nextBufferSlot = 0;
-        std::vector<uint32_t> m_freeBufferSlots;
-        uint32_t m_nextTlasSlot = 0;
+        uint32_t m_nextFreeSlot = 0;
+        std::vector<uint32_t> m_freeSlots;
         std::vector<NS::SharedPtr<MTL::SamplerState>> m_samplers;
     };
 }

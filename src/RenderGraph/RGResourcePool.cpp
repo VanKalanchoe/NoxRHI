@@ -236,6 +236,7 @@ namespace nri
         buffer->Handle = m_Device->createBuffer(BufferDesc{ .size = key.Size, .usage = key.Usage });
 
         const bool isD3D12 = m_Device->getAPI() == NRI_GRAPHICS_API_D3D12;
+        const bool usesDescriptorBuffers = isD3D12 || m_Device->getAPI() == NRI_GRAPHICS_API_METAL;
         if (key.Usage == NRI_BUFFER_USAGE_STORAGE && !isD3D12)
         {
             void* mapped = buffer->Handle.map(0, key.Size);
@@ -246,7 +247,7 @@ namespace nri
             }
         }
 
-        if (isD3D12 && m_ResourceHeap && key.Size > 0)
+        if (usesDescriptorBuffers && m_ResourceHeap && key.Size > 0)
         {
             const bool canSrv = key.Usage != NRI_BUFFER_USAGE_READBACK &&
                                 key.Usage != NRI_BUFFER_USAGE_ACCELERATION_STRUCTURE &&

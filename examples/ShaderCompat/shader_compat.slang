@@ -27,7 +27,7 @@ struct Push
 
 uint LoadIn(Push pc, uint index)
 {
-#if defined(NOX_VULKAN) || defined(NOX_METAL)
+#ifdef NOX_VULKAN
     return ((uint*)pc.inAddress)[index];
 #else
     ByteAddressBuffer buffer = ByteAddressBuffer.Handle(uint2(pc.inSlot, 0));
@@ -42,7 +42,7 @@ float LoadInFloat(Push pc, uint index)
 
 void StoreOut(Push pc, uint index, uint value)
 {
-#if defined(NOX_VULKAN) || defined(NOX_METAL)
+#ifdef NOX_VULKAN
     ((uint*)pc.outAddress)[index] = value;
 #else
     RWByteAddressBuffer buffer = RWByteAddressBuffer.Handle(uint2(pc.outSlot, 0));
@@ -58,7 +58,7 @@ void StoreOutFloat(Push pc, uint index, float value)
 uint AtomicAddOut(Push pc, uint index, uint value)
 {
     uint previous = 0;
-#if defined(NOX_VULKAN) || defined(NOX_METAL)
+#ifdef NOX_VULKAN
     InterlockedAdd(((uint*)pc.outAddress)[index], value, previous);
 #else
     RWByteAddressBuffer buffer = RWByteAddressBuffer.Handle(uint2(pc.outSlot, 0));
@@ -69,7 +69,7 @@ uint AtomicAddOut(Push pc, uint index, uint value)
 
 void AtomicMaxOut(Push pc, uint index, uint value)
 {
-#if defined(NOX_VULKAN) || defined(NOX_METAL)
+#ifdef NOX_VULKAN
     InterlockedMax(((uint*)pc.outAddress)[index], value);
 #else
     RWByteAddressBuffer buffer = RWByteAddressBuffer.Handle(uint2(pc.outSlot, 0));
@@ -133,7 +133,7 @@ void csStructLayout(uint3 id : SV_DispatchThreadID, uniform Push pc)
 {
     BufferRef<LayoutProbe> probes;
     BufferRef<uint> words;
-#if defined(NOX_VULKAN) || defined(NOX_METAL)
+#ifdef NOX_VULKAN
     probes.handle = pc.inAddress;
 #else
     probes.handle = pc.inSlot;
@@ -284,7 +284,7 @@ void csInt64(uint3 id : SV_DispatchThreadID, uniform Push pc)
 float4x4 LoadMatrix(Push pc, uint first)
 {
     BufferRef<float4x4> matrices;
-#if defined(NOX_VULKAN) || defined(NOX_METAL)
+#ifdef NOX_VULKAN
     matrices.handle = pc.inAddress;
 #else
     matrices.handle = pc.inSlot;

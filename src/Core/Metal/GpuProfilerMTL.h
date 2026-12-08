@@ -19,7 +19,7 @@ namespace NRI
         ~GpuProfilerMTL() override = default;
 
         bool isSupported() const override { return !m_counterHeaps.empty(); }
-        float getTimestampPeriod() const override { return 1.0f; } // Metal 4 resolved timestamps are in nanoseconds
+        float getTimestampPeriod() const override { return m_timestampPeriod; }
         uint32_t getTimestampValidBits() const override { return 64u; }
         bool calibrate(uint64_t& outGpuTicks, int64_t& outHostNanoseconds) override;
 
@@ -39,6 +39,9 @@ namespace NRI
     private:
         DeviceMTL& m_device;
         uint32_t m_framesInFlight = 1;
+        float m_timestampPeriod = 1.0f;
+        uint32_t m_timebaseNumer = 1;
+        uint32_t m_timebaseDenom = 1;
         uint32_t m_activeSlot = 0;
         std::vector<NS::SharedPtr<MTL4::CounterHeap>> m_counterHeaps;
         std::vector<uint32_t> m_slotWrittenCounts;

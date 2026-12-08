@@ -85,6 +85,7 @@ endif()
 set(NOXRHI_VMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/VulkanMemoryAllocator-Hpp" CACHE PATH "Path to VulkanMemoryAllocator-Hpp")
 set(NOXRHI_D3D12MA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/D3D12MemoryAllocator" CACHE PATH "Path to D3D12MemoryAllocator")
 set(NOXRHI_METAL_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/metal-cpp" CACHE PATH "Path to Apple metal-cpp")
+set(NOXRHI_METAL_IRCONVERTER_DIR "/usr/local" CACHE PATH "Path to Apple Metal Shader Converter (libmetalirconverter)")
 set(NOXRHI_SLANG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/slang" CACHE PATH "Path to Slang SDK")
 set(NOXRHI_STREAMLINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/Streamline" CACHE PATH "Path to NVIDIA Streamline SDK")
 set(NOXRHI_NRD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/NRD" CACHE PATH "Path to NVIDIA NRD SDK")
@@ -176,14 +177,34 @@ if(WIN32 AND NRI_ENABLE_D3D12)
 endif()
 
 if(APPLE AND NRI_ENABLE_METAL)
+    find_library(NOXRHI_METAL_IRCONVERTER_LIBRARY
+        NAMES metalirconverter
+        PATHS "${NOXRHI_METAL_IRCONVERTER_DIR}/lib" "/usr/local/lib"
+        NO_DEFAULT_PATH
+    )
+    if(NOT NOXRHI_METAL_IRCONVERTER_LIBRARY)
+        find_library(NOXRHI_METAL_IRCONVERTER_LIBRARY NAMES metalirconverter)
+    endif()
+    if(NOT NOXRHI_METAL_IRCONVERTER_LIBRARY)
+        message(FATAL_ERROR "NRI_ENABLE_METAL: libmetalirconverter.dylib not found. Install Apple Metal Shader Converter or set NOXRHI_METAL_IRCONVERTER_DIR.")
+    endif()
+    get_filename_component(NOXRHI_METAL_IRCONVERTER_LIB_DIR "${NOXRHI_METAL_IRCONVERTER_LIBRARY}" DIRECTORY)
+
     target_compile_definitions(NoxRHI PRIVATE NRI_ENABLE_METAL=1)
-    target_include_directories(NoxRHI SYSTEM PRIVATE "${NOXRHI_METAL_CPP_DIR}")
+    target_include_directories(NoxRHI SYSTEM PRIVATE
+        "${NOXRHI_METAL_CPP_DIR}"
+        "${NOXRHI_METAL_IRCONVERTER_DIR}/include/metal_irconverter"
+        "${NOXRHI_METAL_IRCONVERTER_DIR}/include/metal_irconverter_runtime"
+    )
     target_link_libraries(NoxRHI PRIVATE
+        "${NOXRHI_METAL_IRCONVERTER_LIBRARY}"
         "-framework Metal"
         "-framework MetalFX"
         "-framework QuartzCore"
         "-framework Foundation"
     )
+    set_property(TARGET NoxRHI APPEND PROPERTY BUILD_RPATH "${NOXRHI_METAL_IRCONVERTER_LIB_DIR}")
+    set_property(TARGET NoxRHI APPEND PROPERTY INSTALL_RPATH "@loader_path;${NOXRHI_METAL_IRCONVERTER_LIB_DIR}")
 endif()
 
 if(NRI_ENABLE_NONE)
@@ -213,10 +234,8 @@ if(NRI_ENABLE_SLANG)
             message(FATAL_ERROR "NRI_ENABLE_SLANG: no libslang-compiler / libslang in ${NOXRHI_SLANG_DIR}/lib")
         endif()
         target_link_libraries(NoxRHI PRIVATE "${NOXRHI_SLANG_LIBRARY}")
-        set_target_properties(NoxRHI PROPERTIES
-            BUILD_RPATH "${NOXRHI_SLANG_DIR}/lib"
-            INSTALL_RPATH "@loader_path;${NOXRHI_SLANG_DIR}/lib"
-        )
+        set_property(TARGET NoxRHI APPEND PROPERTY BUILD_RPATH "${NOXRHI_SLANG_DIR}/lib")
+        set_property(TARGET NoxRHI APPEND PROPERTY INSTALL_RPATH "@loader_path;${NOXRHI_SLANG_DIR}/lib")
     endif()
 endif()
 

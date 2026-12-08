@@ -234,10 +234,10 @@ namespace nox
             return buffer;
         }
 
-        // The references a shader needs for `buffer` (see BufferRefs). Call once per buffer: on D3D12 it registers descriptors.
+        // The references a shader needs for `buffer` (see BufferRefs). Call once per buffer: on D3D12/Metal it registers descriptors.
         BufferRefs Refs(const nri::Buffer& buffer, uint64_t size, bool writable)
         {
-            if (!IsD3D12())
+            if (!IsD3D12() && !IsMetal())
             {
                 const uint64_t address = buffer.getDeviceAddress();
                 return { address, writable ? address : 0 };

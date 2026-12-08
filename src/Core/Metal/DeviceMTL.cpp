@@ -10,8 +10,11 @@
 #include "SwapchainMTL.h"
 #include "TextureMTL.h"
 #include "TimelineSemaphoreMTL.h"
+#include "../../Extensions/ShaderCompiler/ShaderCompiler.h"
 #include "../Log.h"
 
+#include <chrono>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
@@ -44,6 +47,43 @@ namespace NRI
         if (!m_compiler)
             throw std::runtime_error("Metal 4: failed to create MTL4Compiler: " + MetalErrorString(error));
 
+        // Global root signature for Apple Metal Shader Converter (matches DeviceD3D12 byte-for-byte):
+        //   root param 0: 63 DWORD constants at b0, space0 (pushData, bytes 0..251 of TLAB)
+        //   root param 1:  1 DWORD constant  at b1, space0 (NoxIndirectDrawId, bytes 252..255 of TLAB)
+        //   SM 6.6 ResourceDescriptorHeap + SamplerDescriptorHeap directly indexed.
+        {
+            IRRootParameter1 params[2]{};
+            params[0].ParameterType = IRRootParameterType32BitConstants;
+            params[0].ShaderVisibility = IRShaderVisibilityAll;
+            params[0].Constants.ShaderRegister = 0;
+            params[0].Constants.RegisterSpace = 0;
+            params[0].Constants.Num32BitValues = kMetalPushDataMaxBytes / sizeof(uint32_t);
+
+            params[1].ParameterType = IRRootParameterType32BitConstants;
+            params[1].ShaderVisibility = IRShaderVisibilityAll;
+            params[1].Constants.ShaderRegister = 1;
+            params[1].Constants.RegisterSpace = 0;
+            params[1].Constants.Num32BitValues = 1;
+
+            IRVersionedRootSignatureDescriptor rsDesc{};
+            rsDesc.version = IRRootSignatureVersion_1_1;
+            rsDesc.desc_1_1.NumParameters = 2;
+            rsDesc.desc_1_1.pParameters = params;
+            rsDesc.desc_1_1.Flags = static_cast<IRRootSignatureFlags>(
+                IRRootSignatureFlagCBVSRVUAVHeapDirectlyIndexed |
+                IRRootSignatureFlagSamplerHeapDirectlyIndexed);
+
+            IRError* irError = nullptr;
+            m_globalRootSignature = IRRootSignatureCreateFromDescriptor(&rsDesc, &irError);
+            if (!m_globalRootSignature)
+            {
+                const uint32_t code = irError ? IRErrorGetCode(irError) : 0u;
+                if (irError)
+                    IRErrorDestroy(irError);
+                throw std::runtime_error("Metal 4: failed to create IRRootSignature (code " + std::to_string(code) + ").");
+            }
+        }
+
         auto residencyDesc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
         residencyDesc->setLabel(NS::String::string("NoxRHI.GlobalResidencySet", NS::UTF8StringEncoding));
         residencyDesc->setInitialCapacity(256);
@@ -57,6 +97,48 @@ namespace NRI
         m_retirementEvent->setSignaledValue(0);
         m_bridgeEvent = NS::TransferPtr(m_device->newSharedEvent());
         m_bridgeEvent->setSignaledValue(0);
+
+        // Only attach MTL::LogState when explicitly requested (attaching a shader log buffer to every command buffer adds GPU overhead).
+        {
+            const char* shaderLogEnv = std::getenv("NRI_METAL_SHADER_LOG");
+            if (shaderLogEnv && shaderLogEnv[0] == '1')
+            {
+                auto logDesc = NS::TransferPtr(MTL::LogStateDescriptor::alloc()->init());
+                logDesc->setLevel(MTL::LogLevelInfo);
+                logDesc->setBufferSize(64 * 1024);
+                NS::Error* logErr = nullptr;
+                m_logState = NS::TransferPtr(m_device->newLogState(logDesc.get(), &logErr));
+                if (m_logState)
+                {
+                    m_logState->addLogHandler([](NS::String* subsystem, NS::String* category, MTL::LogLevel level, NS::String* message)
+                    {
+                        const char* sub = (subsystem && subsystem->utf8String()) ? subsystem->utf8String() : "Metal";
+                        const char* cat = (category && category->utf8String()) ? category->utf8String() : "";
+                        const char* msg = (message && message->utf8String()) ? message->utf8String() : "";
+                        if (level >= MTL::LogLevelError)
+                            NRI_LOG_ERROR("[Metal:{}/{}] {}", sub, cat, msg);
+                        else if (level == MTL::LogLevelNotice)
+                            NRI_LOG_WARN("[Metal:{}/{}] {}", sub, cat, msg);
+                        else
+                            NRI_LOG_INFO("[Metal:{}/{}] {}", sub, cat, msg);
+                    });
+                    m_cmdBufferOptions = NS::TransferPtr(MTL4::CommandBufferOptions::alloc()->init());
+                    m_cmdBufferOptions->setLogState(m_logState.get());
+                }
+            }
+
+            m_commitOptions = NS::TransferPtr(MTL4::CommitOptions::alloc()->init());
+            if (m_commitOptions)
+            {
+                m_commitOptions->addFeedbackHandler([](MTL4::CommitFeedback* feedback)
+                {
+                    if (!feedback)
+                        return;
+                    if (NS::Error* err = feedback->error())
+                        NRI_LOG_ERROR("Metal 4 GPU commit error: {}", MetalErrorString(err));
+                });
+            }
+        }
 
         m_supportsMetal4RayTracing = m_device->supportsRaytracing() && m_device->supportsFamily(MTL::GPUFamilyApple9);
         m_supportsMeshIcb = m_device->supportsFamily(MTL::GPUFamilyApple9);
@@ -80,7 +162,7 @@ namespace NRI
         m_features.shaderFloat16 = true;
         m_features.shaderInt64 = true;
         m_features.waveSize = 32;
-        m_features.maxPushDataSize = 4096;
+        m_features.maxPushDataSize = kMetalPushDataMaxBytes;
 
         const char* gpuName = m_device->name() && m_device->name()->utf8String() ? m_device->name()->utf8String() : "Unknown Metal GPU";
         NRI_LOG_INFO("Metal 4 device initialized: {} (Metal4=1, RayQuery={}, HwRT={}, Mesh={}, UnifiedMem={})",
@@ -377,6 +459,8 @@ namespace NRI
                 ulong indirectAddr;
                 ulong countAddr;
                 ulong dstAddr;
+                ulong baseTlabAddr;
+                ulong dstTlabAddr;
                 uint maxDrawCount;
                 uint stride;
                 uint argByteOffset;
@@ -388,6 +472,7 @@ namespace NRI
                 uint rawCount = *(const device uint*)p.countAddr;
                 uint drawCount = min(rawCount, p.maxDrawCount);
                 device uint* dst = (device uint*)(p.dstAddr + ulong(tid) * 12ul);
+                const device uint* rec = (const device uint*)(p.indirectAddr + ulong(tid) * ulong(p.stride));
                 if (tid < drawCount) {
                     const device uint* src = (const device uint*)(p.indirectAddr + ulong(tid) * ulong(p.stride) + ulong(p.argByteOffset));
                     dst[0] = src[0];
@@ -397,6 +482,13 @@ namespace NRI
                     dst[0] = 0u;
                     dst[1] = 0u;
                     dst[2] = 0u;
+                }
+                if (p.dstTlabAddr != 0ul) {
+                    const device uint* baseTlab = (const device uint*)p.baseTlabAddr;
+                    device uint* dstTlab = (device uint*)(p.dstTlabAddr + ulong(tid) * 256ul);
+                    for (uint w = 0u; w < 63u; ++w)
+                        dstTlab[w] = baseTlab ? baseTlab[w] : 0u;
+                    dstTlab[63u] = (tid < drawCount) ? rec[0] : 0u;
                 }
             }
         )";
@@ -519,8 +611,10 @@ namespace NRI
         if (m_shuttingDown)
             return;
         m_shuttingDown = true;
+        PipelineMTL::FinishPendingBuilds();
         waitIdle();
         drainDeferredDeletions();
+        PipelineMTL::ClearDeviceLibraryCache(m_device.get());
         m_clearRectPsos.clear();
         m_clearRectLibrary.reset();
         m_sanitizeIndirectMeshPso.reset();
@@ -532,9 +626,17 @@ namespace NRI
             m_legacyRtQueue->removeResidencySet(m_residencySet.get());
         if (m_commandQueue && m_residencySet)
             m_commandQueue->removeResidencySet(m_residencySet.get());
+        m_commitOptions.reset();
+        m_cmdBufferOptions.reset();
+        m_logState.reset();
         m_bridgeEvent.reset();
         m_retirementEvent.reset();
         m_residencySet.reset();
+        if (m_globalRootSignature)
+        {
+            IRRootSignatureDestroy(m_globalRootSignature);
+            m_globalRootSignature = nullptr;
+        }
         m_compiler.reset();
         m_legacyRtQueue.reset();
         m_commandQueue.reset();
@@ -557,7 +659,30 @@ namespace NRI
 
     std::unique_ptr<Pipeline> DeviceMTL::createPipeline(const PipelineDesc& desc, ShaderCompiler& compiler)
     {
-        return std::make_unique<PipelineMTL>(*this, desc, compiler);
+        auto pipeline = std::make_unique<PipelineMTL>(*this, desc, compiler);
+        if (ShaderProgress* progress = GetShaderProgress(); progress && progress->OnPipelineCreated && !pipeline->isBuiltOnPool())
+            progress->OnPipelineCreated();
+        return pipeline;
+    }
+
+    void DeviceMTL::precompileShaderModules(const std::vector<std::string>& sources, ShaderCompiler& compiler)
+    {
+        PipelineMTL::PrecompileModules(sources, compiler, m_shaderCacheDir);
+    }
+
+    bool DeviceMTL::compileShaderModules(const std::vector<std::string>& sources, ShaderCompiler& compiler)
+    {
+        return PipelineMTL::CompileModulesNow(sources, compiler, m_shaderCacheDir);
+    }
+
+    void DeviceMTL::finishPipelineBuilds()
+    {
+        const auto started = std::chrono::steady_clock::now();
+        const PipelineMTL::BuildStats stats = PipelineMTL::FinishPendingBuilds();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        if (stats.Parallel + stats.Compiled + stats.Failed > 0)
+            NRI_LOG_INFO("Pipelines (Metal): {} built in parallel from the cache, {} compiled in parallel, {} failed (waited {:.0f} ms for them)",
+                         stats.Parallel, stats.Compiled, stats.Failed, ms);
     }
 
     std::unique_ptr<CommandAllocator> DeviceMTL::createCommandAllocator(CommandBufferReset resetMode, QueueType queue)

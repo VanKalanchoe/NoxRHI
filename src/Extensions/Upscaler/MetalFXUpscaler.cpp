@@ -393,7 +393,21 @@ namespace NRI
                 m_impl->pendingReset = true;
             }
 
-            cmdMtl.endComputeEncoder();
+            if (m_impl->fence)
+            {
+                MTL4::ComputeCommandEncoder* enc = cmdMtl.ensureComputeEncoder();
+                enc->barrierAfterQueueStages(
+                    MTL::StageVertex | MTL::StageFragment | MTL::StageObject | MTL::StageMesh |
+                    MTL::StageDispatch | MTL::StageBlit | MTL::StageAccelerationStructure,
+                    MTL::StageDispatch,
+                    MTL4::VisibilityOptionDevice);
+                enc->updateFence(m_impl->fence.get(), MTL::StageDispatch);
+                cmdMtl.endComputeEncoder();
+            }
+            else
+            {
+                cmdMtl.endComputeEncoder();
+            }
             devMtl->commitResidencySetIfNeeded();
             m_impl->temporalScaler->setColorTexture(mtlInColor);
             m_impl->temporalScaler->setDepthTexture(mtlDepth);
@@ -407,6 +421,7 @@ namespace NRI
             m_impl->temporalScaler->setMotionVectorScaleY(mtlMvScaleY);
             m_impl->temporalScaler->setDepthReversed(true);
             m_impl->temporalScaler->setReset(doReset || m_impl->pendingReset);
+            m_impl->temporalScaler->setFence(m_impl->fence.get());
             m_impl->temporalScaler->encodeToCommandBuffer(cmdMtl.getCurrentRecordingCommandBuffer());
             cmdMtl.retainExternalObject(m_impl->temporalScaler.get());
             m_impl->pendingReset = false;
@@ -526,6 +541,17 @@ namespace NRI
         }
         else
         {
+            if (m_impl->fence)
+            {
+                MTL4::ComputeCommandEncoder* enc = cmdMtl.ensureComputeEncoder();
+                enc->barrierAfterQueueStages(
+                    MTL::StageVertex | MTL::StageFragment | MTL::StageObject | MTL::StageMesh |
+                    MTL::StageDispatch | MTL::StageBlit | MTL::StageAccelerationStructure,
+                    MTL::StageDispatch,
+                    MTL4::VisibilityOptionDevice);
+                enc->updateFence(m_impl->fence.get(), MTL::StageDispatch);
+                signaledFence = true;
+            }
             cmdMtl.endComputeEncoder();
         }
 

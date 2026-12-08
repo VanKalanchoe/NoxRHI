@@ -23,9 +23,15 @@ namespace NRI
         ScopedAutoreleasePool pool;
 
         if (desc.directFormat != UINT32_MAX)
-            m_pixelFormat = static_cast<MTL::PixelFormat>(desc.directFormat);
+        {
+            m_pixelFormat = ToMetalPixelFormatFromVkFormat(desc.directFormat);
+            if (m_pixelFormat == MTL::PixelFormatInvalid)
+                m_pixelFormat = ToMetalPixelFormat(desc.format, desc.usage);
+        }
         else
+        {
             m_pixelFormat = ToMetalPixelFormat(desc.format, desc.usage);
+        }
 
         if (m_pixelFormat == MTL::PixelFormatInvalid)
             throw std::runtime_error("Metal 4: unsupported texture pixel format.");
@@ -75,19 +81,28 @@ namespace NRI
 
         MTL::TextureUsage mtlUsage = MTL::TextureUsageShaderRead;
         const bool isCompressed = (m_format >= ImageFormat::BC1_UNorm && m_format <= ImageFormat::BC7_UNorm_SRGB);
-        const bool isDepth = (m_usage == TextureUsage::DepthStencilAttachment || m_pixelFormat == MTL::PixelFormatDepth32Float);
-        const bool isSRGB = (m_format == ImageFormat::Surface || m_format == ImageFormat::SRGBA8 || m_format == ImageFormat::SRGB8);
+        const bool isSRGB = (m_format == ImageFormat::Surface || m_format == ImageFormat::SRGBA8 || m_format == ImageFormat::SRGB8 ||
+                             m_pixelFormat == MTL::PixelFormatRGBA8Unorm_sRGB || m_pixelFormat == MTL::PixelFormatBGRA8Unorm_sRGB);
 
-        if (m_usage == TextureUsage::ColorAttachment || m_usage == TextureUsage::ColorResolveAttachment || m_usage == TextureUsage::DepthStencilAttachment)
+        // Keep usage flags minimal (matching TextureD3D12) and omit TextureUsagePixelFormatView:
+        // same-format texture type views (2D -> 2DArray, Cube -> CubeArray) do not require PixelFormatView,
+        // and unnecessary ShaderWrite / RenderTarget / PixelFormatView flags disable Apple Silicon lossless compression.
+        if (m_usage == TextureUsage::ColorAttachment || m_usage == TextureUsage::ColorResolveAttachment)
+        {
             mtlUsage |= MTL::TextureUsageRenderTarget;
-        if (m_usage == TextureUsage::Storage || (!isCompressed && !isDepth && !isSRGB && m_sampleCount == 1))
+            if (m_usage == TextureUsage::ColorAttachment && m_format != ImageFormat::Surface && !isCompressed && !isSRGB && m_sampleCount <= 1)
+                mtlUsage |= MTL::TextureUsageShaderWrite;
+        }
+        else if (m_usage == TextureUsage::DepthStencilAttachment)
+        {
+            mtlUsage |= MTL::TextureUsageRenderTarget;
+        }
+        else if (m_usage == TextureUsage::Storage)
+        {
             mtlUsage |= MTL::TextureUsageShaderWrite;
-        if (!isCompressed && !isDepth && m_sampleCount == 1)
-            mtlUsage |= MTL::TextureUsageRenderTarget;
-        if (m_format == ImageFormat::R32SINT && m_sampleCount == 1)
-            mtlUsage |= MTL::TextureUsageShaderAtomic;
-        if (m_mipLevels > 1 || m_isCubeMap)
-            mtlUsage |= MTL::TextureUsagePixelFormatView;
+            if (m_format == ImageFormat::R32SINT && m_sampleCount <= 1)
+                mtlUsage |= MTL::TextureUsageShaderAtomic;
+        }
 
         td->setUsage(mtlUsage);
 
@@ -108,23 +123,20 @@ namespace NRI
             return;
 
         auto tex = std::move(m_texture);
-        auto views = std::move(m_mipViews);
-        auto storageViews = std::move(m_storageMipViews);
-        DeviceMTL* dev = &m_device;
-        dev->enqueueDeferredDeletion([dev, tex = std::move(tex), views = std::move(views), storageViews = std::move(storageViews)]() mutable
+        std::unordered_map<uint64_t, NS::SharedPtr<MTL::Texture>> irViews;
         {
-            for (auto& [_, view] : storageViews)
+            std::lock_guard lock(m_viewsMutex);
+            irViews = std::move(m_irDescriptorViews);
+        }
+        DeviceMTL* dev = &m_device;
+        dev->enqueueDeferredDeletion([dev, tex = std::move(tex), irViews = std::move(irViews)]() mutable
+        {
+            for (auto& [_, view] : irViews)
             {
                 if (view)
                     dev->removeResidentAllocation(view.get());
             }
-            storageViews.clear();
-            for (auto& [_, view] : views)
-            {
-                if (view)
-                    dev->removeResidentAllocation(view.get());
-            }
-            views.clear();
+            irViews.clear();
             dev->removeResidentAllocation(tex.get());
             tex.reset();
         });
@@ -139,47 +151,48 @@ namespace NRI
         return m_arrayLayers;
     }
 
-    MTL::Texture* TextureMTL::getMipView(uint32_t mipLevel)
+    MTL::Texture* TextureMTL::getIRDescriptorView(bool forStorage, uint32_t mipLevel)
     {
-        if (mipLevel == 0 && m_mipLevels == 1)
+        if (!m_texture)
+            return nullptr;
+
+        // Apple Metal Shader Converter translates 2D/RW2D -> TextureType2DArray, Cube -> TextureTypeCubeArray,
+        // and MSAA 2D -> TextureType2DMultisampleArray so a single AIR intrinsic covers arrayed and non-arrayed resources.
+        MTL::TextureType targetType = MTL::TextureType2DArray;
+        if (m_depth > 1)
+            targetType = MTL::TextureType3D;
+        else if (m_sampleCount > 1)
+            targetType = MTL::TextureType2DMultisampleArray;
+        else if (m_isCubeMap)
+            targetType = forStorage ? MTL::TextureType2DArray : MTL::TextureTypeCubeArray;
+
+        const bool allMips = (mipLevel == ~0u);
+        const uint32_t firstMip = allMips ? 0u : std::min(mipLevel, m_mipLevels - 1u);
+        const uint32_t mipCount = allMips ? m_mipLevels : 1u;
+
+        if (m_texture->textureType() == targetType && firstMip == 0u && mipCount == m_mipLevels)
             return m_texture.get();
-        if (auto it = m_mipViews.find(mipLevel); it != m_mipViews.end())
+
+        const uint64_t key = (static_cast<uint64_t>(targetType) << 32) |
+                             (static_cast<uint64_t>(firstMip) << 16) |
+                             static_cast<uint64_t>(mipCount);
+
+        std::lock_guard lock(m_viewsMutex);
+        if (auto it = m_irDescriptorViews.find(key); it != m_irDescriptorViews.end())
             return it->second.get();
 
+        ScopedAutoreleasePool pool;
         auto view = NS::TransferPtr(m_texture->newTextureView(
             m_pixelFormat,
-            m_texture->textureType(),
-            NS::Range::Make(mipLevel, 1),
+            targetType,
+            NS::Range::Make(firstMip, mipCount),
             NS::Range::Make(0, getSliceCount())));
         if (!view)
             return m_texture.get();
 
         m_device.addResidentAllocation(view.get());
         MTL::Texture* raw = view.get();
-        m_mipViews.emplace(mipLevel, std::move(view));
-        return raw;
-    }
-
-    MTL::Texture* TextureMTL::getStorageMipView(uint32_t mipLevel)
-    {
-        if (!m_isCubeMap)
-            return getMipView(mipLevel);
-
-        if (auto it = m_storageMipViews.find(mipLevel); it != m_storageMipViews.end())
-            return it->second.get();
-
-        // Metal requires an explicit MTLTextureType2DArray view to write cubemap faces via RWTexture2DArray.
-        auto view = NS::TransferPtr(m_texture->newTextureView(
-            m_pixelFormat,
-            MTL::TextureType2DArray,
-            NS::Range::Make(mipLevel, 1),
-            NS::Range::Make(0, getSliceCount())));
-        if (!view)
-            return m_texture.get();
-
-        m_device.addResidentAllocation(view.get());
-        MTL::Texture* raw = view.get();
-        m_storageMipViews.emplace(mipLevel, std::move(view));
+        m_irDescriptorViews.emplace(key, std::move(view));
         return raw;
     }
 
@@ -230,6 +243,7 @@ namespace NRI
                     MTL::Origin::Make(0, 0, 0));
             }
         }
+        cmd.markComputeWorkEncoded();
     }
 
     void TextureMTL::recordInitialLayout(CommandBuffer& /*cmdBuffer*/)
@@ -266,6 +280,7 @@ namespace NRI
                 0,
                 MTL::Origin::Make(r.x, r.y, 0));
         }
+        cmd.markComputeWorkEncoded();
     }
 
     void TextureMTL::copyImageToBuffer(CommandBuffer& commandBuffer, Buffer& dstBuffer, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
@@ -293,6 +308,7 @@ namespace NRI
             0,
             static_cast<NS::UInteger>(bytesPerRow),
             static_cast<NS::UInteger>(bytesPerImage));
+        cmd.markComputeWorkEncoded();
     }
 
     void TextureMTL::blitTo(CommandBuffer& commandBuffer, Texture2D& dst)
@@ -305,6 +321,7 @@ namespace NRI
         enc->copyFromTexture(
             m_texture.get(), 0, 0, MTL::Origin::Make(0, 0, 0), MTL::Size::Make(w, h, 1),
             dstTex.getNativeTexture(), 0, 0, MTL::Origin::Make(0, 0, 0));
+        cmd.markComputeWorkEncoded();
     }
 
     void TextureMTL::generateMipmaps(CommandBuffer& commandBuffer)
@@ -314,5 +331,6 @@ namespace NRI
         auto& cmd = static_cast<CommandBufferMTL&>(commandBuffer);
         MTL4::ComputeCommandEncoder* enc = cmd.ensureComputeEncoder();
         enc->generateMipmaps(m_texture.get());
+        cmd.markComputeWorkEncoded();
     }
 }

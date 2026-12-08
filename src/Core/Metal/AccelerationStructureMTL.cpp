@@ -2,6 +2,7 @@
 #include "DeviceMTL.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -21,17 +22,35 @@ namespace NRI
             throw std::runtime_error("Metal 4: failed to allocate MTL::AccelerationStructure.");
 
         m_device.addResidentAllocation(m_as.get());
+
+        if (m_type == AccelerationStructureType::TopLevel)
+        {
+            m_irHeaderBuffer = NS::TransferPtr(m_device.getNativeDevice()->newBuffer(
+                sizeof(IRRaytracingAccelerationStructureGPUHeader), MTL::ResourceStorageModeShared));
+            if (!m_irHeaderBuffer)
+                throw std::runtime_error("Metal 4: failed to allocate IRRaytracingAccelerationStructureGPUHeader buffer.");
+            std::memset(m_irHeaderBuffer->contents(), 0, sizeof(IRRaytracingAccelerationStructureGPUHeader));
+            auto* header = static_cast<IRRaytracingAccelerationStructureGPUHeader*>(m_irHeaderBuffer->contents());
+            header->accelerationStructureID = m_as->gpuResourceID()._impl;
+            header->addressOfInstanceContributions = 0;
+            m_device.addResidentAllocation(m_irHeaderBuffer.get());
+        }
     }
 
     AccelerationStructureMTL::~AccelerationStructureMTL()
     {
-        if (!m_as)
+        if (!m_as && !m_irHeaderBuffer)
             return;
         auto as = std::move(m_as);
+        auto hdr = std::move(m_irHeaderBuffer);
         DeviceMTL* dev = &m_device;
-        dev->enqueueDeferredDeletion([dev, as = std::move(as)]() mutable
+        dev->enqueueDeferredDeletion([dev, as = std::move(as), hdr = std::move(hdr)]() mutable
         {
-            dev->removeResidentAllocation(as.get());
+            if (hdr)
+                dev->removeResidentAllocation(hdr.get());
+            if (as)
+                dev->removeResidentAllocation(as.get());
+            hdr.reset();
             as.reset();
         });
     }
@@ -39,6 +58,11 @@ namespace NRI
     uint64_t AccelerationStructureMTL::getDeviceAddress() const
     {
         return m_as ? static_cast<uint64_t>(m_as->gpuResourceID()._impl) : 0;
+    }
+
+    uint64_t AccelerationStructureMTL::getIRHeaderGpuAddress() const
+    {
+        return m_irHeaderBuffer ? static_cast<uint64_t>(m_irHeaderBuffer->gpuAddress()) : 0;
     }
 
     NS::SharedPtr<MTL4::AccelerationStructureDescriptor> AccelerationStructureMTL::buildMTL4Descriptor(

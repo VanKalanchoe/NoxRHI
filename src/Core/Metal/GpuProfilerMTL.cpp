@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <mach/mach_time.h>
 
 namespace NRI
 {
@@ -13,6 +14,14 @@ namespace NRI
         , m_framesInFlight(std::max(framesInFlight, 1u))
         , m_slotWrittenCounts(m_framesInFlight, 0u)
     {
+        mach_timebase_info_data_t tb{};
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer > 0 && tb.denom > 0)
+        {
+            m_timebaseNumer = tb.numer;
+            m_timebaseDenom = tb.denom;
+            m_timestampPeriod = static_cast<float>(static_cast<double>(tb.numer) / static_cast<double>(tb.denom));
+        }
+
         ScopedAutoreleasePool pool;
         NS::Error* error = nullptr;
         auto desc = NS::TransferPtr(MTL4::CounterHeapDescriptor::alloc()->init());
@@ -45,7 +54,9 @@ namespace NRI
         const auto hostAfter = std::chrono::steady_clock::now().time_since_epoch();
         const int64_t nsBefore = std::chrono::duration_cast<std::chrono::nanoseconds>(hostBefore).count();
         const int64_t nsAfter = std::chrono::duration_cast<std::chrono::nanoseconds>(hostAfter).count();
-        outGpuTicks = static_cast<uint64_t>(gpuTs);
+        // MTL::Device::sampleTimestamps reports nanoseconds, whereas MTL4::CounterHeap timestamps are in Mach ticks.
+        outGpuTicks = static_cast<uint64_t>(
+            (static_cast<unsigned __int128>(gpuTs) * m_timebaseDenom) / m_timebaseNumer);
         outHostNanoseconds = nsBefore + (nsAfter - nsBefore) / 2;
         return gpuTs != 0;
     }

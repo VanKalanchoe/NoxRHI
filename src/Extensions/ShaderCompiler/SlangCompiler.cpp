@@ -19,6 +19,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <dlfcn.h>
 #endif
 
 namespace NRI
@@ -110,7 +112,20 @@ namespace NRI
         Slang::ComPtr<slang::IGlobalSession> session;
         slang::createGlobalSession(session.writeRef());
         if (session)
+        {
+#ifdef __APPLE__
+            // Locate libdxcompiler.dylib beside libslang-compiler.dylib so Slang can emit DXIL for Metal Shader Converter.
+            Dl_info dlInfo{};
+            void* slangSym = dlsym(RTLD_DEFAULT, "slang_createGlobalSession");
+            if (slangSym && dladdr(slangSym, &dlInfo) != 0 && dlInfo.dli_fname)
+            {
+                const std::filesystem::path slangLibDir = std::filesystem::path(dlInfo.dli_fname).parent_path();
+                if (std::filesystem::exists(slangLibDir / "libdxcompiler.dylib"))
+                    session->setDownstreamCompilerPath(SLANG_PASS_THROUGH_DXC, slangLibDir.string().c_str());
+            }
+#endif
             ++m_sessionCount;
+        }
         return session;
     }
 
@@ -194,15 +209,10 @@ namespace NRI
     {
         SlangCompileTarget targetFormat = SLANG_SPIRV;
         const char* profileName = "spirv_1_6";
-        if (m_targetAPI == GraphicsAPI::D3D12)
+        if (m_targetAPI == GraphicsAPI::D3D12 || m_targetAPI == GraphicsAPI::Metal)
         {
             targetFormat = SLANG_DXIL;
             profileName = "sm_6_6";
-        }
-        else if (m_targetAPI == GraphicsAPI::Metal)
-        {
-            targetFormat = SLANG_METAL;
-            profileName = nullptr;
         }
 
         auto slangTargets{
@@ -231,19 +241,9 @@ namespace NRI
             slangOptions.push_back({ slang::CompilerOptionName::Capability, { slang::CompilerOptionValueKind::Int, globalSession->findCapability("spvDescriptorHeapEXT") } });
             slangOptions.push_back({ slang::CompilerOptionName::Capability, { slang::CompilerOptionValueKind::Int, globalSession->findCapability("spvRayQueryKHR") } });
         }
-        else if (m_targetAPI == GraphicsAPI::Metal)
-        {
-            slangOptions.push_back({
-                slang::CompilerOptionName::MacroDefine,
-                {
-                    .kind = slang::CompilerOptionValueKind::String,
-                    .stringValue0 = "NOX_METAL",
-                    .stringValue1 = "1"
-                }
-            });
-        }
         else
         {
+            // Both D3D12 and Metal (via Apple Metal Shader Converter) consume SM 6.6 DXIL with identical bindings/push layout.
             slangOptions.push_back({
                 slang::CompilerOptionName::MacroDefine,
                 {
@@ -404,41 +404,18 @@ namespace NRI
             if (SLANG_FAILED(result) || !linked)
                 throw std::runtime_error("Slang failed to link entry point '" + entryName + "' in: " + path);
 
-            // D3D12 packs push data as a constant buffer; Vulkan (scalar layout) packs it like the host's C++ struct. A difference reads
-            // the wrong bytes on D3D12 with no other error, so it is reported here.
-            if (m_targetAPI == GraphicsAPI::D3D12)
+            // D3D12 / Metal (DXIL) pack push data as a constant buffer; Vulkan (scalar layout) packs it like the host's C++ struct. A
+            // difference reads the wrong bytes on D3D12/Metal with no other error, so it is reported here.
+            if (m_targetAPI == GraphicsAPI::D3D12 || m_targetAPI == GraphicsAPI::Metal)
             {
                 if (const std::string difference = CheckPushLayoutMatchesScalar(linked.get()); !difference.empty())
-                    NRI_LOG_ERROR("Push data of '{}' ({}) differs between the APIs: {}. D3D12 packs push data as a constant buffer -- a struct "
+                    NRI_LOG_ERROR("Push data of '{}' ({}) differs between the APIs: {}. D3D12/Metal pack push data as a constant buffer -- a struct "
                                   "member starts a new 16-byte row and a vector may not cross one -- while Vulkan packs it tightly. Keep "
                                   "structs out of push data (a uint64_t reference with a property, see nox_gpu.slang) and keep vectors "
                                   "inside 16-byte rows.", entryName, path, difference);
             }
 
-            SlangUInt threadGroupSize[3] = { 1, 1, 1 };
-            if (m_targetAPI == GraphicsAPI::Metal)
-            {
-                if (slang::ProgramLayout* layout = linked->getLayout(0))
-                {
-                    if (slang::EntryPointReflection* reflection = layout->getEntryPointByIndex(0))
-                        reflection->getComputeThreadGroupSize(3, threadGroupSize);
-                }
-            }
-
             result = linked->getEntryPointCode(0, 0, targetCode.writeRef(), targetDiagnostics.writeRef());
-            if (SLANG_SUCCEEDED(result) && targetCode && m_targetAPI == GraphicsAPI::Metal)
-            {
-                const std::string header = "// NOX_NUMTHREADS " + std::to_string(std::max<SlangUInt>(threadGroupSize[0], 1)) + " " +
-                                           std::to_string(std::max<SlangUInt>(threadGroupSize[1], 1)) + " " +
-                                           std::to_string(std::max<SlangUInt>(threadGroupSize[2], 1)) + "\n";
-                const char* dataPtr = static_cast<const char*>(targetCode->getBufferPointer());
-                const size_t dataSize = targetCode->getBufferSize();
-                std::vector<char> out;
-                out.reserve(header.size() + dataSize);
-                out.insert(out.end(), header.begin(), header.end());
-                out.insert(out.end(), dataPtr, dataPtr + dataSize);
-                return out;
-            }
         }
         else
         {
@@ -523,7 +500,7 @@ namespace NRI
                 slang::EntryPointReflection* reflection = layout ? layout->getEntryPointByIndex(0) : nullptr;
                 const std::string name = reflection && reflection->getName() ? reflection->getName() : std::string();
 
-                if (m_targetAPI == GraphicsAPI::D3D12)
+                if (m_targetAPI == GraphicsAPI::D3D12 || m_targetAPI == GraphicsAPI::Metal)
                 {
                     if (const std::string difference = CheckPushLayoutMatchesScalar(singleLinked.get()); !difference.empty())
                         NRI_LOG_ERROR("Push data of '{}' ({}) differs between the APIs: {}. Keep structs out of push data (a uint64_t reference "
@@ -539,24 +516,7 @@ namespace NRI
                 if (diagnostics)
                     NRI_LOG_WARN("Slang target-code diagnostics ({}:{}): {}", path, name, static_cast<const char*>(diagnostics->getBufferPointer()));
                 const char* bytes = static_cast<const char*>(code->getBufferPointer());
-                if (m_targetAPI == GraphicsAPI::Metal)
-                {
-                    SlangUInt threadGroupSize[3] = { 1, 1, 1 };
-                    if (reflection)
-                        reflection->getComputeThreadGroupSize(3, threadGroupSize);
-                    const std::string header = "// NOX_NUMTHREADS " + std::to_string(std::max<SlangUInt>(threadGroupSize[0], 1)) + " " +
-                                               std::to_string(std::max<SlangUInt>(threadGroupSize[1], 1)) + " " +
-                                               std::to_string(std::max<SlangUInt>(threadGroupSize[2], 1)) + "\n";
-                    std::vector<char> out;
-                    out.reserve(header.size() + code->getBufferSize());
-                    out.insert(out.end(), header.begin(), header.end());
-                    out.insert(out.end(), bytes, bytes + code->getBufferSize());
-                    codes.emplace_back(name, std::move(out));
-                }
-                else
-                {
-                    codes.emplace_back(name, std::vector<char>(bytes, bytes + code->getBufferSize()));
-                }
+                codes.emplace_back(name, std::vector<char>(bytes, bytes + code->getBufferSize()));
             }
             return codes;
         }

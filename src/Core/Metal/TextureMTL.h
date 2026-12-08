@@ -3,6 +3,7 @@
 #include "../Texture.h"
 #include "MetalCommon.h"
 
+#include <mutex>
 #include <unordered_map>
 
 namespace NRI
@@ -34,8 +35,7 @@ namespace NRI
         TextureUsage getUsage() const override { return m_usage; }
 
         MTL::Texture* getNativeTexture() const { return m_texture.get(); }
-        MTL::Texture* getMipView(uint32_t mipLevel);
-        MTL::Texture* getStorageMipView(uint32_t mipLevel);
+        MTL::Texture* getIRDescriptorView(bool forStorage, uint32_t mipLevel = ~0u);
         MTL::PixelFormat getPixelFormat() const { return m_pixelFormat; }
         ImageFormat getImageFormat() const { return m_format; }
         uint32_t getSampleCount() const { return m_sampleCount; }
@@ -45,8 +45,8 @@ namespace NRI
     private:
         DeviceMTL& m_device;
         NS::SharedPtr<MTL::Texture> m_texture;
-        std::unordered_map<uint32_t, NS::SharedPtr<MTL::Texture>> m_mipViews;
-        std::unordered_map<uint32_t, NS::SharedPtr<MTL::Texture>> m_storageMipViews;
+        std::mutex m_viewsMutex;
+        std::unordered_map<uint64_t, NS::SharedPtr<MTL::Texture>> m_irDescriptorViews;
         uint32_t m_width = 0;
         uint32_t m_height = 0;
         uint32_t m_depth = 1;

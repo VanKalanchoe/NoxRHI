@@ -19,7 +19,7 @@ namespace NRI
     class CommandBufferMTL final : public CommandBuffer
     {
     public:
-        static constexpr uint64_t kPushRingSize = 256 * 1024;
+        static constexpr uint64_t kPushRingSize = 1024 * 1024;
 
         CommandBufferMTL(DeviceMTL& device, CommandAllocatorMTL& allocator, uint32_t framesInFlight, CommandBufferReset resetMode);
         ~CommandBufferMTL() override;
@@ -35,6 +35,7 @@ namespace NRI
         MTL4::CommandBuffer* getCurrentRecordingCommandBuffer() { return currentActiveMtl4CommandBuffer(); }
         void retainExternalObject(NS::Object* obj);
         void markExternalWorkEncoded();
+        void markComputeWorkEncoded() { m_hasEncodedWorkSinceLastBarrier = true; }
 
         void begin(uint32_t index = 0, bool oneTimeSubmit = false) override;
         void end(uint32_t index = 0) override;
@@ -113,8 +114,9 @@ namespace NRI
 
     private:
         void applyGraphicsStateBeforeDraw();
-        void populateArgumentTable(MTL4::ArgumentTable* table, uint32_t pushIndex);
-        void bindArgumentsForCompute(MTL4::ComputeCommandEncoder* enc, uint32_t pushIndex);
+        uint64_t allocPushRing(const void* data, uint32_t size);
+        void populateArgumentTable(MTL4::ArgumentTable* table, uint64_t tlabAddr);
+        void bindArgumentsForCompute(MTL4::ComputeCommandEncoder* enc);
         void drawMeshTasksIndirectCountImpl(Buffer& indirectBuffer, uint64_t offset, Buffer& countBuffer, uint64_t countOffset,
                                             uint32_t maxDrawCount, uint32_t stride, uint32_t argByteOffset);
         void flushOpenCommandBufferDebugGroups();
@@ -153,6 +155,9 @@ namespace NRI
             NS::SharedPtr<MTL::Buffer> sanitizedIndirectArgsBuffer;
             uint64_t sanitizedIndirectArgsCapacity = 0;
             uint64_t sanitizedIndirectArgsOffset = 0;
+            NS::SharedPtr<MTL::Buffer> perDrawTlabBuffer;
+            uint64_t perDrawTlabCapacity = 0;
+            uint64_t perDrawTlabOffset = 0;
             std::vector<Segment> segments;
             std::vector<NS::SharedPtr<NS::Object>> retainedExternalObjects;
             bool mtl4Recording = false;
@@ -180,7 +185,7 @@ namespace NRI
         MTL::Stages m_pendingQueueBarrierStages = 0;
         bool m_hasEncodedWorkSinceLastBarrier = false;
 
-        // Bound descriptor heaps & push data
+        // Bound descriptor heaps & push data (256-byte TLAB in pushRingBuffer)
         uint64_t m_resourceHeapAddr = 0;
         uint64_t m_samplerHeapAddr = 0;
         uint64_t m_pushGpuAddr = 0;

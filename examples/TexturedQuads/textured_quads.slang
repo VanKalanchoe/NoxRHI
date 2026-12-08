@@ -1,19 +1,3 @@
-#ifdef NOX_METAL
-struct NoxMetalResourceHeap
-{
-    Texture2D<float4> textures[4096];
-    RWTexture2D<float4> rwTextures[4096];
-    RWTexture2D<int> rwTexturesInt[4096];
-    RaytracingAccelerationStructure tlases[64];
-};
-struct NoxMetalSamplerHeap
-{
-    SamplerState samplers[256];
-};
-ParameterBlock<NoxMetalResourceHeap> g_NoxResourceHeap;
-ParameterBlock<NoxMetalSamplerHeap> g_NoxSamplerHeap;
-#endif
-
 struct PushConstants
 {
     uint4 texIndices;
@@ -74,11 +58,7 @@ VSOut vertMain(uint vertexId : SV_VertexID, uniform PushConstants pc)
 [shader("fragment")]
 float4 fragMain(VSOut input, uniform PushConstants pc) : SV_Target
 {
-#ifdef NOX_METAL
-    return g_NoxResourceHeap.textures[pc.imageHeapOffset + input.texSlot].Sample(g_NoxSamplerHeap.samplers[0], input.uv);
-#else
     Texture2D tex = Texture2D.Handle(uint2(pc.imageHeapOffset + input.texSlot, 0));
     SamplerState linearSampler = SamplerState.Handle(uint2(0, 0));
     return tex.Sample(linearSampler, input.uv);
-#endif
 }

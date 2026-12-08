@@ -48,6 +48,8 @@ namespace NRI
                 m_device.getNativeDevice()->newBuffer(static_cast<NS::UInteger>(kPushRingSize), MTL::ResourceStorageModeShared));
             if (!m_slots[i].pushRingBuffer)
                 throw std::runtime_error("Metal 4: failed to allocate push data ring buffer.");
+            std::memset(m_slots[i].pushRingBuffer->contents(), 0, kMetalTlabBytes);
+            m_slots[i].pushOffset = kMetalTlabBytes;
             m_device.addResidentAllocation(m_slots[i].pushRingBuffer.get());
         }
 
@@ -94,6 +96,8 @@ namespace NRI
                 rings.push_back(std::move(slot.indirectRangeBuffer));
             if (slot.sanitizedIndirectArgsBuffer)
                 rings.push_back(std::move(slot.sanitizedIndirectArgsBuffer));
+            if (slot.perDrawTlabBuffer)
+                rings.push_back(std::move(slot.perDrawTlabBuffer));
             for (auto& icb : slot.indirectMeshIcbs)
             {
                 if (icb)
@@ -143,12 +147,14 @@ namespace NRI
             return;
         if (m_renderEncoder)
         {
-            m_renderEncoder->writeTimestamp(MTL4::TimestampGranularityPrecise, MTL::RenderStageFragment, counterHeap, index);
+            m_renderEncoder->writeTimestamp(MTL4::TimestampGranularityRelaxed, MTL::RenderStageFragment, counterHeap, index);
             return;
         }
-        // Close any open compute encoder so zone begin/end timestamps sample the same command-buffer timeline in order.
         if (m_computeEncoder)
-            endComputeEncoder();
+        {
+            m_computeEncoder->writeTimestamp(MTL4::TimestampGranularityRelaxed, counterHeap, index);
+            return;
+        }
         currentActiveMtl4CommandBuffer()->writeTimestampIntoHeap(counterHeap, index);
     }
 
@@ -167,7 +173,10 @@ namespace NRI
             MTL4::CommandAllocator* alloc = (m_resetMode == CommandBufferReset::PerCommandBuffer)
                 ? slot.ownAllocator.get()
                 : m_allocator.getNativeAllocator();
-            seg.mtl4CmdBuf->beginCommandBuffer(alloc);
+            if (MTL4::CommandBufferOptions* opts = m_device.getCommandBufferOptions())
+                seg.mtl4CmdBuf->beginCommandBuffer(alloc, opts);
+            else
+                seg.mtl4CmdBuf->beginCommandBuffer(alloc);
             slot.segments.push_back(std::move(seg));
             slot.mtl4Recording = true;
             m_pendingQueueBarrierStages = 0;
@@ -220,7 +229,10 @@ namespace NRI
                     // Already signaled by the legacy RT command buffer below; wait before running Metal 4.
                 }
                 const MTL4::CommandBuffer* cbs[1] = { seg.mtl4CmdBuf.get() };
-                q4->commit(cbs, 1);
+                if (MTL4::CommitOptions* opts = m_device.getCommitOptions())
+                    q4->commit(cbs, 1, opts);
+                else
+                    q4->commit(cbs, 1);
                 lastWasLegacy = false;
                 hasPriorWork = true;
             }
@@ -295,11 +307,12 @@ namespace NRI
         ScopedAutoreleasePool pool;
         m_activeSlot = index < m_slots.size() ? index : 0u;
         Slot& slot = m_slots[m_activeSlot];
-        slot.pushOffset = 0;
+        slot.pushOffset = kMetalTlabBytes;
         slot.convertedInstancesOffset = 0;
         slot.indirectMeshIcbCursor = 0;
         slot.indirectRangeOffset = 0;
         slot.sanitizedIndirectArgsOffset = 0;
+        slot.perDrawTlabOffset = 0;
         slot.segments.clear();
         slot.retainedExternalObjects.clear();
         slot.mtl4Recording = false;
@@ -508,6 +521,7 @@ namespace NRI
     void CommandBufferMTL::bindPipeline(PipelineBindPoint bindPoint, Pipeline& pipeline)
     {
         auto* mtlPipe = static_cast<PipelineMTL*>(&pipeline);
+        mtlPipe->ensureBuilt();
         if (bindPoint == PipelineBindPoint::Compute)
         {
             m_computePipeline = mtlPipe;
@@ -579,9 +593,8 @@ namespace NRI
         if (!clearPso)
             return;
 
-        const uint64_t savedPush = m_pushGpuAddr;
         const float rgba[4] = { color.r, color.g, color.b, color.a };
-        pushData(rgba, sizeof(rgba));
+        const uint64_t clearPushAddr = allocPushRing(rgba, sizeof(rgba));
 
         m_renderEncoder->setRenderPipelineState(clearPso);
         m_lastBoundRenderPso = nullptr;
@@ -594,7 +607,7 @@ namespace NRI
         m_renderEncoder->setViewport(MTL::Viewport{
             0.0, 0.0, static_cast<double>(std::max(m_activeRenderWidth, 1u)), static_cast<double>(std::max(m_activeRenderHeight, 1u)), 0.0, 1.0
         });
-        m_fragmentArgTable->setAddress(m_pushGpuAddr, 0);
+        m_fragmentArgTable->setAddress(clearPushAddr, 0);
         m_renderEncoder->setArgumentTable(m_fragmentArgTable.get(), MTL::RenderStageFragment);
 
         for (uint32_t i = 0; i < rectCount; ++i)
@@ -608,8 +621,6 @@ namespace NRI
             m_renderEncoder->setScissorRect(MTL::ScissorRect{ rx, ry, rw, rh });
             m_renderEncoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
         }
-
-        m_pushGpuAddr = savedPush;
     }
 
     void CommandBufferMTL::setVertexInput() {}
@@ -703,19 +714,30 @@ namespace NRI
         m_lastBoundComputePso = nullptr;
     }
 
+    uint64_t CommandBufferMTL::allocPushRing(const void* data, uint32_t size)
+    {
+        if (!data || size == 0)
+            return 0;
+        Slot& slot = m_slots[m_activeSlot];
+        const uint64_t alignedSize = (static_cast<uint64_t>(size) + 15ull) & ~15ull;
+        if (slot.pushOffset + alignedSize > kPushRingSize)
+            throw std::runtime_error("Metal 4: command buffer push data ring exceeded 1 MB.");
+
+        auto* dst = static_cast<uint8_t*>(slot.pushRingBuffer->contents()) + slot.pushOffset;
+        std::memcpy(dst, data, size);
+        const uint64_t gpuAddr = static_cast<uint64_t>(slot.pushRingBuffer->gpuAddress()) + slot.pushOffset;
+        slot.pushOffset += alignedSize;
+        return gpuAddr;
+    }
+
     void CommandBufferMTL::pushData(const void* data, uint32_t size)
     {
         if (!data || size == 0)
             return;
-        Slot& slot = m_slots[m_activeSlot];
-        const uint64_t alignedSize = (static_cast<uint64_t>(size) + 15ull) & ~15ull;
-        if (slot.pushOffset + alignedSize > kPushRingSize)
-            throw std::runtime_error("Metal 4: command buffer push data ring exceeded 256 KB.");
-
-        auto* dst = static_cast<uint8_t*>(slot.pushRingBuffer->contents()) + slot.pushOffset;
-        std::memcpy(dst, data, size);
-        m_pushGpuAddr = static_cast<uint64_t>(slot.pushRingBuffer->gpuAddress()) + slot.pushOffset;
-        slot.pushOffset += alignedSize;
+        alignas(16) uint8_t tlab[kMetalTlabBytes]{};
+        const uint32_t copyBytes = std::min<uint32_t>(size, kMetalPushDataMaxBytes);
+        std::memcpy(tlab, data, copyBytes);
+        m_pushGpuAddr = allocPushRing(tlab, kMetalTlabBytes);
     }
 
     void CommandBufferMTL::bindVertexBuffers(uint32_t firstBinding, Buffer& buffer, uint64_t offset)
@@ -730,21 +752,23 @@ namespace NRI
         m_indexBufferSize = buffer.getSize() > offset ? buffer.getSize() - offset : 0;
     }
 
-    void CommandBufferMTL::populateArgumentTable(MTL4::ArgumentTable* table, uint32_t pushIndex)
+    void CommandBufferMTL::populateArgumentTable(MTL4::ArgumentTable* table, uint64_t tlabAddr)
     {
         if (!table)
             return;
-        if (m_resourceHeapAddr != 0 && pushIndex != 0)
-            table->setAddress(m_resourceHeapAddr, 0);
-        if (m_samplerHeapAddr != 0 && pushIndex != 1)
-            table->setAddress(m_samplerHeapAddr, 1);
-        if (m_pushGpuAddr != 0 && pushIndex != ~0u)
-            table->setAddress(m_pushGpuAddr, pushIndex);
+        if (m_resourceHeapAddr != 0)
+            table->setAddress(m_resourceHeapAddr, kIRDescriptorHeapBindPoint);
+        if (m_samplerHeapAddr != 0)
+            table->setAddress(m_samplerHeapAddr, kIRSamplerHeapBindPoint);
+        const uint64_t effectiveTlab = tlabAddr != 0
+            ? tlabAddr
+            : static_cast<uint64_t>(m_slots[m_activeSlot].pushRingBuffer->gpuAddress());
+        table->setAddress(effectiveTlab, kIRArgumentBufferBindPoint);
     }
 
-    void CommandBufferMTL::bindArgumentsForCompute(MTL4::ComputeCommandEncoder* enc, uint32_t pushIndex)
+    void CommandBufferMTL::bindArgumentsForCompute(MTL4::ComputeCommandEncoder* enc)
     {
-        populateArgumentTable(m_computeArgTable.get(), pushIndex);
+        populateArgumentTable(m_computeArgTable.get(), m_pushGpuAddr);
         enc->setArgumentTable(m_computeArgTable.get());
     }
 
@@ -796,18 +820,21 @@ namespace NRI
 
         if (m_graphicsPipeline->hasMeshShaders())
         {
-            populateArgumentTable(m_objectArgTable.get(), m_graphicsPipeline->getObjectPushBufferIndex());
+            populateArgumentTable(m_objectArgTable.get(), m_pushGpuAddr);
             m_renderEncoder->setArgumentTable(m_objectArgTable.get(), MTL::RenderStageObject);
-            populateArgumentTable(m_meshArgTable.get(), m_graphicsPipeline->getMeshPushBufferIndex());
+
+            populateArgumentTable(m_meshArgTable.get(), m_pushGpuAddr);
             m_renderEncoder->setArgumentTable(m_meshArgTable.get(), MTL::RenderStageMesh);
-            populateArgumentTable(m_fragmentArgTable.get(), m_graphicsPipeline->getFragmentPushBufferIndex());
+
+            populateArgumentTable(m_fragmentArgTable.get(), m_pushGpuAddr);
             m_renderEncoder->setArgumentTable(m_fragmentArgTable.get(), MTL::RenderStageFragment);
         }
         else
         {
-            populateArgumentTable(m_vertexArgTable.get(), m_graphicsPipeline->getVertexPushBufferIndex());
+            populateArgumentTable(m_vertexArgTable.get(), m_pushGpuAddr);
             m_renderEncoder->setArgumentTable(m_vertexArgTable.get(), MTL::RenderStageVertex);
-            populateArgumentTable(m_fragmentArgTable.get(), m_graphicsPipeline->getFragmentPushBufferIndex());
+
+            populateArgumentTable(m_fragmentArgTable.get(), m_pushGpuAddr);
             m_renderEncoder->setArgumentTable(m_fragmentArgTable.get(), MTL::RenderStageFragment);
         }
     }
@@ -818,6 +845,15 @@ namespace NRI
             return;
         ensureRenderEncoder();
         applyGraphicsStateBeforeDraw();
+        if (m_graphicsPipeline->vertexNeedsDrawParams())
+        {
+            IRRuntimeDrawParams dp{};
+            dp.draw = IRRuntimeDrawArgument{ vertexCount, instanceCount, firstVertex, firstInstance };
+            const uint16_t idxType = kIRNonIndexedDraw;
+            m_vertexArgTable->setAddress(allocPushRing(&dp, sizeof(dp)), kIRArgumentBufferDrawArgumentsBindPoint);
+            m_vertexArgTable->setAddress(allocPushRing(&idxType, sizeof(idxType)), kIRArgumentBufferUniformsBindPoint);
+            m_renderEncoder->setArgumentTable(m_vertexArgTable.get(), MTL::RenderStageVertex);
+        }
         m_renderEncoder->drawPrimitives(MTL::PrimitiveTypeTriangle, firstVertex, vertexCount, instanceCount, firstInstance);
     }
 
@@ -829,6 +865,15 @@ namespace NRI
         applyGraphicsStateBeforeDraw();
         const uint64_t byteOffset = static_cast<uint64_t>(firstIndex) * sizeof(uint32_t);
         const uint64_t remaining = m_indexBufferSize > byteOffset ? m_indexBufferSize - byteOffset : 0;
+        if (m_graphicsPipeline->vertexNeedsDrawParams())
+        {
+            IRRuntimeDrawParams dp{};
+            dp.drawIndexed = IRRuntimeDrawIndexedArgument{ indexCount, instanceCount, firstIndex, vertexOffset, firstInstance };
+            const uint16_t idxType = static_cast<uint16_t>(MTL::IndexTypeUInt32 + 1);
+            m_vertexArgTable->setAddress(allocPushRing(&dp, sizeof(dp)), kIRArgumentBufferDrawArgumentsBindPoint);
+            m_vertexArgTable->setAddress(allocPushRing(&idxType, sizeof(idxType)), kIRArgumentBufferUniformsBindPoint);
+            m_renderEncoder->setArgumentTable(m_vertexArgTable.get(), MTL::RenderStageVertex);
+        }
         m_renderEncoder->drawIndexedPrimitives(
             MTL::PrimitiveTypeTriangle,
             indexCount,
@@ -896,10 +941,12 @@ namespace NRI
             m_pendingQueueBarrierStages |= kRenderEncoderStages;
         }
 
-        if (!m_device.supportsMeshIndirectCommandBuffers())
+        const bool needsPerDrawId = (argByteOffset > 0u);
+
+        if (!m_device.supportsMeshIndirectCommandBuffers() || needsPerDrawId)
         {
-            // Apple7/Apple8 (M1/M2) do not support mesh shaders in ICBs: sanitize indirect args to (0,0,0) past count on GPU
-            // and issue indirect drawMeshThreadgroups directly.
+            // Apple7/Apple8 (M1/M2) do not support mesh shaders in ICBs, and WithDrawId draws patch per-draw
+            // uint32_t drawID (offset 0 of each indirect command record) into b1 (byte 252) of a per-draw TLAB.
             MTL::ComputePipelineState* sanitizePso = m_device.getSanitizeIndirectMeshDrawsPipeline();
             if (!sanitizePso)
                 return;
@@ -934,11 +981,48 @@ namespace NRI
             const uint64_t dstAddr = static_cast<uint64_t>(slot.sanitizedIndirectArgsBuffer->gpuAddress()) + slot.sanitizedIndirectArgsOffset;
             slot.sanitizedIndirectArgsOffset += alignedBytes;
 
+            uint64_t dstTlabAddr = 0;
+            if (needsPerDrawId)
+            {
+                const uint64_t tlabBytes = static_cast<uint64_t>(maxDrawCount) * kMetalTlabBytes;
+                const uint64_t tlabReq = slot.perDrawTlabOffset + tlabBytes;
+                if (!slot.perDrawTlabBuffer || tlabReq > slot.perDrawTlabCapacity)
+                {
+                    const uint64_t newCap = std::max<uint64_t>(tlabReq * 2ull, 256ull * 1024ull);
+                    auto newBuf = NS::TransferPtr(m_device.getNativeDevice()->newBuffer(
+                        static_cast<NS::UInteger>(newCap), MTL::ResourceStorageModePrivate));
+                    if (!newBuf)
+                        throw std::runtime_error("Metal 4: failed to allocate per-draw TLAB buffer.");
+                    m_device.addResidentAllocation(newBuf.get());
+                    if (slot.perDrawTlabBuffer)
+                    {
+                        auto oldBuf = std::move(slot.perDrawTlabBuffer);
+                        DeviceMTL* dev = &m_device;
+                        dev->enqueueDeferredDeletion([dev, oldBuf = std::move(oldBuf)]() mutable
+                        {
+                            dev->removeResidentAllocation(oldBuf.get());
+                            oldBuf.reset();
+                        });
+                    }
+                    slot.perDrawTlabBuffer = std::move(newBuf);
+                    slot.perDrawTlabCapacity = newCap;
+                    slot.perDrawTlabOffset = 0;
+                }
+                dstTlabAddr = static_cast<uint64_t>(slot.perDrawTlabBuffer->gpuAddress()) + slot.perDrawTlabOffset;
+                slot.perDrawTlabOffset += tlabBytes;
+            }
+
+            const uint64_t baseTlabAddr = m_pushGpuAddr != 0
+                ? m_pushGpuAddr
+                : static_cast<uint64_t>(slot.pushRingBuffer->gpuAddress());
+
             struct SanitizeMeshParams
             {
                 uint64_t indirectAddr;
                 uint64_t countAddr;
                 uint64_t dstAddr;
+                uint64_t baseTlabAddr;
+                uint64_t dstTlabAddr;
                 uint32_t maxDrawCount;
                 uint32_t stride;
                 uint32_t argByteOffset;
@@ -947,6 +1031,8 @@ namespace NRI
                 indirectBuffer.getDeviceAddress() + offset,
                 countBuffer.getDeviceAddress() + countOffset,
                 dstAddr,
+                baseTlabAddr,
+                dstTlabAddr,
                 maxDrawCount,
                 stride,
                 argByteOffset,
@@ -954,15 +1040,13 @@ namespace NRI
             };
 
             MTL4::ComputeCommandEncoder* enc = ensureComputeEncoder();
-            const uint64_t savedPush = m_pushGpuAddr;
-            pushData(&params, sizeof(params));
+            const uint64_t sanitizePushAddr = allocPushRing(&params, sizeof(params));
             enc->setComputePipelineState(sanitizePso);
             m_lastBoundComputePso = nullptr;
-            m_computeArgTable->setAddress(m_pushGpuAddr, 0);
+            m_computeArgTable->setAddress(sanitizePushAddr, 0);
             enc->setArgumentTable(m_computeArgTable.get());
             const uint32_t groups = (maxDrawCount + 63u) / 64u;
             enc->dispatchThreadgroups(MTL::Size::Make(groups, 1, 1), MTL::Size::Make(64, 1, 1));
-            m_pushGpuAddr = savedPush;
             m_hasEncodedWorkSinceLastBarrier = true;
             endComputeEncoder();
 
@@ -971,7 +1055,19 @@ namespace NRI
             const MTL::Size objTg = m_graphicsPipeline->getObjectThreadgroupSize();
             const MTL::Size meshTg = m_graphicsPipeline->getMeshThreadgroupSize();
             for (uint32_t i = 0; i < maxDrawCount; ++i)
+            {
+                if (needsPerDrawId)
+                {
+                    const uint64_t tlabAddr = dstTlabAddr + static_cast<uint64_t>(i) * kMetalTlabBytes;
+                    m_objectArgTable->setAddress(tlabAddr, kIRArgumentBufferBindPoint);
+                    m_renderEncoder->setArgumentTable(m_objectArgTable.get(), MTL::RenderStageObject);
+                    m_meshArgTable->setAddress(tlabAddr, kIRArgumentBufferBindPoint);
+                    m_renderEncoder->setArgumentTable(m_meshArgTable.get(), MTL::RenderStageMesh);
+                    m_fragmentArgTable->setAddress(tlabAddr, kIRArgumentBufferBindPoint);
+                    m_renderEncoder->setArgumentTable(m_fragmentArgTable.get(), MTL::RenderStageFragment);
+                }
                 m_renderEncoder->drawMeshThreadgroups(dstAddr + static_cast<uint64_t>(i) * 12ull, objTg, meshTg);
+            }
             return;
         }
 
@@ -1075,15 +1171,13 @@ namespace NRI
         enc->resetCommandsInBuffer(icb, NS::Range::Make(0, maxDrawCount));
         enc->barrierAfterEncoderStages(MTL::StageBlit, MTL::StageDispatch, MTL4::VisibilityOptionDevice);
 
-        const uint64_t savedPush = m_pushGpuAddr;
-        pushData(&params, sizeof(params));
+        const uint64_t encodePushAddr = allocPushRing(&params, sizeof(params));
         enc->setComputePipelineState(encodePso);
         m_lastBoundComputePso = nullptr;
-        m_computeArgTable->setAddress(m_pushGpuAddr, 0);
+        m_computeArgTable->setAddress(encodePushAddr, 0);
         enc->setArgumentTable(m_computeArgTable.get());
         const uint32_t groups = (maxDrawCount + 63u) / 64u;
         enc->dispatchThreadgroups(MTL::Size::Make(groups, 1, 1), MTL::Size::Make(64, 1, 1));
-        m_pushGpuAddr = savedPush;
         m_hasEncodedWorkSinceLastBarrier = true;
         endComputeEncoder();
 
@@ -1119,7 +1213,7 @@ namespace NRI
             enc->setComputePipelineState(pso);
             m_lastBoundComputePso = pso;
         }
-        bindArgumentsForCompute(enc, m_computePipeline->getComputePushBufferIndex());
+        bindArgumentsForCompute(enc);
         enc->dispatchThreadgroups(
             MTL::Size::Make(groupCountX, groupCountY, groupCountZ),
             m_computePipeline->getComputeThreadgroupSize());
@@ -1183,16 +1277,14 @@ namespace NRI
                 uint32_t value;
             } params{ dst.getDeviceAddress() + offset, static_cast<uint32_t>(fillSize / 4ull), value };
 
-            const uint64_t savedPush = m_pushGpuAddr;
-            pushData(&params, sizeof(params));
+            const uint64_t fillPushAddr = allocPushRing(&params, sizeof(params));
             enc->setComputePipelineState(fillPso);
             m_lastBoundComputePso = nullptr;
-            m_computeArgTable->setAddress(m_pushGpuAddr, 0);
+            m_computeArgTable->setAddress(fillPushAddr, 0);
             enc->setArgumentTable(m_computeArgTable.get());
             const uint32_t groups = (params.wordCount + 63u) / 64u;
             if (groups > 0)
                 enc->dispatchThreadgroups(MTL::Size::Make(groups, 1, 1), MTL::Size::Make(64, 1, 1));
-            m_pushGpuAddr = savedPush;
             m_hasEncodedWorkSinceLastBarrier = true;
         }
     }
@@ -1307,16 +1399,14 @@ namespace NRI
             uint32_t pad;
         } params{ srcAddress, dstAddress, instanceCount, 0u };
 
-        const uint64_t savedPush = m_pushGpuAddr;
-        pushData(&params, sizeof(params));
+        const uint64_t convertPushAddr = allocPushRing(&params, sizeof(params));
         enc->setComputePipelineState(convertPso);
         m_lastBoundComputePso = nullptr;
-        m_computeArgTable->setAddress(m_pushGpuAddr, 0);
+        m_computeArgTable->setAddress(convertPushAddr, 0);
         enc->setArgumentTable(m_computeArgTable.get());
         const uint32_t groups = (instanceCount + 63u) / 64u;
         enc->dispatchThreadgroups(MTL::Size::Make(groups, 1, 1), MTL::Size::Make(64, 1, 1));
         enc->barrierAfterEncoderStages(MTL::StageDispatch, MTL::StageAccelerationStructure, MTL4::VisibilityOptionDevice);
-        m_pushGpuAddr = savedPush;
         return dstAddress;
     }
 
@@ -1502,9 +1592,92 @@ namespace NRI
         executionBarrier();
     }
 
-    void CommandBufferMTL::resourceBarriers(std::span<const TextureBarrierDesc>, std::span<const BufferBarrierDesc>)
+    void CommandBufferMTL::resourceBarriers(std::span<const TextureBarrierDesc> textures, std::span<const BufferBarrierDesc> buffers)
     {
-        executionBarrier();
+        constexpr uint32_t kWriteAccessMask =
+            AccessBits::ShaderWrite | AccessBits::ColorAttachmentWrite | AccessBits::DepthStencilWrite |
+            AccessBits::TransferWrite | AccessBits::AccelerationStructureWrite;
+
+        auto toMetalStages = [](uint32_t stages) -> MTL::Stages
+        {
+            MTL::Stages out = 0;
+            if (stages & (StageBits::Compute | StageBits::RayTracing))
+                out |= MTL::StageDispatch;
+            if (stages & StageBits::Transfer)
+                out |= MTL::StageBlit;
+            if (stages & StageBits::AccelerationStructureBuild)
+                out |= MTL::StageAccelerationStructure;
+            if (stages & StageBits::Vertex)
+                out |= MTL::StageVertex;
+            if (stages & StageBits::Task)
+                out |= MTL::StageObject;
+            if (stages & StageBits::Mesh)
+                out |= MTL::StageMesh;
+            if (stages & (StageBits::Fragment | StageBits::ColorAttachmentOutput | StageBits::FragmentTests))
+                out |= MTL::StageFragment;
+            if (stages & StageBits::Indirect)
+                out |= MTL::StageDispatch | MTL::StageVertex | MTL::StageObject | MTL::StageMesh;
+            return out;
+        };
+
+        MTL::Stages srcStages = 0;
+        MTL::Stages dstStages = 0;
+        bool hasDataHazard = false; // RAW or WAW: requires Device visibility (cache flush/invalidate)
+        bool hasExecHazard = false; // WAR: requires stage ordering only (VisibilityOptionNone)
+
+        auto accumulate = [&](const ResourceState& before, const ResourceState& after)
+        {
+            if (before.access == AccessBits::None)
+                return;
+            const bool beforeWrites = (before.access & kWriteAccessMask) != 0;
+            const bool afterWrites = (after.access & kWriteAccessMask) != 0;
+            if (!beforeWrites && !afterWrites)
+                return; // Read-after-read: no barrier needed on Metal.
+
+            if (beforeWrites)
+                hasDataHazard = true;
+            else
+                hasExecHazard = true;
+            srcStages |= toMetalStages(before.stages);
+            dstStages |= toMetalStages(after.stages);
+        };
+
+        for (const TextureBarrierDesc& tb : textures)
+            accumulate(tb.before, tb.after);
+        for (const BufferBarrierDesc& bb : buffers)
+            accumulate(bb.before, bb.after);
+
+        if (!hasDataHazard && !hasExecHazard)
+            return;
+
+        if (srcStages == 0)
+            srcStages = kComputeEncoderStages | kRenderEncoderStages;
+        if (dstStages == 0)
+            dstStages = kComputeEncoderStages | kRenderEncoderStages;
+
+        const MTL4::VisibilityOptions visibility =
+            hasDataHazard ? MTL4::VisibilityOptionDevice : MTL4::VisibilityOptionNone;
+
+        if (m_computeEncoder)
+        {
+            const MTL::Stages encSrc = srcStages & kComputeEncoderStages;
+            const MTL::Stages encDst = dstStages & kComputeEncoderStages;
+            if (encSrc != 0 && encDst != 0)
+                m_computeEncoder->barrierAfterEncoderStages(encSrc, encDst, visibility);
+            if ((dstStages & kRenderEncoderStages) != 0)
+                m_pendingQueueBarrierStages |= (encSrc != 0 ? encSrc : kComputeEncoderStages);
+        }
+        else if (m_renderEncoder)
+        {
+            const MTL::Stages encSrc = srcStages & kRenderEncoderStages;
+            const MTL::Stages encDst = dstStages & kRenderEncoderStages;
+            if (encSrc != 0 && encDst != 0)
+                m_renderEncoder->barrierAfterEncoderStages(encSrc, encDst, visibility);
+        }
+        else
+        {
+            m_pendingQueueBarrierStages |= srcStages;
+        }
     }
 
     void CommandBufferMTL::flushOpenCommandBufferDebugGroups()

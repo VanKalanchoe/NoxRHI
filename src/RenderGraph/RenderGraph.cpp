@@ -90,10 +90,10 @@ namespace nri
     uint64_t RGPassContext::BufferReadRef(RGBuffer buffer) const
     {
         NriBuffer handle = Buffer(buffer);
-        if (m_Graph.m_Device && m_Graph.m_Device->getAPI() == NRI_GRAPHICS_API_D3D12)
+        if (m_Graph.m_Device && (m_Graph.m_Device->getAPI() == NRI_GRAPHICS_API_D3D12 || m_Graph.m_Device->getAPI() == NRI_GRAPHICS_API_METAL))
         {
             const uint32_t slot = m_Graph.m_Buffers[buffer.Index].ReadSlot;
-            RGAssertCheck(slot != ~0u, "RGPassContext::BufferReadRef: buffer has no D3D12 SRV slot");
+            RGAssertCheck(slot != ~0u, "RGPassContext::BufferReadRef: buffer has no SRV descriptor slot");
             return static_cast<uint64_t>(slot);
         }
         return nriGetBufferDeviceAddress(handle);
@@ -102,10 +102,10 @@ namespace nri
     uint64_t RGPassContext::BufferWriteRef(RGBuffer buffer) const
     {
         NriBuffer handle = Buffer(buffer);
-        if (m_Graph.m_Device && m_Graph.m_Device->getAPI() == NRI_GRAPHICS_API_D3D12)
+        if (m_Graph.m_Device && (m_Graph.m_Device->getAPI() == NRI_GRAPHICS_API_D3D12 || m_Graph.m_Device->getAPI() == NRI_GRAPHICS_API_METAL))
         {
             const uint32_t slot = m_Graph.m_Buffers[buffer.Index].WriteSlot;
-            RGAssertCheck(slot != ~0u, "RGPassContext::BufferWriteRef: buffer has no D3D12 UAV slot");
+            RGAssertCheck(slot != ~0u, "RGPassContext::BufferWriteRef: buffer has no UAV descriptor slot");
             return static_cast<uint64_t>(slot);
         }
         return nriGetBufferDeviceAddress(handle);
