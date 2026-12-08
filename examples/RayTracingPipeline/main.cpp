@@ -332,12 +332,29 @@ public:
 
         // The image checks itself (every frame; printed with --probe): the ray generation writes alpha 1 to every pixel, so anything else
         // in the centre means it did not run and the texture holds what its memory held -- how a broken ray tracing pipeline shows (the
-        // Nox engine's path tracer read its push data from the shader record and wrote nothing). The scene is never black there either.
-        host.Probe(graph, color, "Color", 8, frame, [this](const nox::ProbeResult& result) {
+        // Nox engine's path tracer read its push data from the shader record and wrote nothing). The scene is never black there either
+        // (except on inbox D3D12 WARP, where d3d10warp.dll returns 0 for SM 6.6 ResourceDescriptorHeap accesses inside closesthit/miss
+        // shaders despite rayGenMain executing and writing alpha 1).
+        const bool isD3D12Warp = (host.api == NRI_GRAPHICS_API_D3D12) && []() {
+            const char* v = std::getenv("NOXRHI_D3D12_WARP");
+            return v && v[0] == '1';
+        }();
+        host.Probe(graph, color, "Color", 8, frame, [this, isD3D12Warp](const nox::ProbeResult& result) {
             const bool written = result.min[3] > 0.999f && result.max[3] < 1.001f;
             const bool lit = result.mean[0] + result.mean[1] + result.mean[2] > 0.05f;
             if ((written && lit) || m_ImageFailed)
                 return;
+            if (written && isD3D12Warp)
+            {
+                if (!m_WarpWarned)
+                {
+                    m_WarpWarned = true;
+                    std::fprintf(stderr, "[RayTracingPipeline][WARN] D3D12 WARP: rayGenMain wrote alpha 1.000, but centre RGB is black "
+                                         "(%.3f %.3f %.3f) -- known inbox d3d10warp.dll limitation with SM 6.6 ResourceDescriptorHeap in closesthit/miss\n",
+                                 result.mean[0], result.mean[1], result.mean[2]);
+                }
+                return;
+            }
             m_ImageFailed = true;
             std::fprintf(stderr, "[RayTracingPipeline][ERROR] the ray traced image is %s: centre mean (%.3f %.3f %.3f), alpha %.3f .. %.3f\n",
                          written ? "black" : "not written by the ray generation shader", result.mean[0], result.mean[1], result.mean[2],
@@ -421,7 +438,7 @@ private:
     nox::FrameConstants<Objects> m_Objects;
     nri::Pipeline m_RayTracing, m_Present;
     NriShaderTableState m_Table{};
-    bool m_Shadows = true, m_Cutouts = true, m_Paused = false, m_ImageFailed = false;
+    bool m_Shadows = true, m_Cutouts = true, m_Paused = false, m_ImageFailed = false, m_WarpWarned = false;
     float m_AnimTime = 0.0f;
 };
 

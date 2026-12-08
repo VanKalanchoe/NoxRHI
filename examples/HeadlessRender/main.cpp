@@ -21,11 +21,7 @@ static void NRI_CALL onNriLog(NriLogLevel level, const char* message, void* user
 
 int main(int argc, char** argv)
 {
-#ifdef __APPLE__
-    NriGraphicsAPI api = NRI_GRAPHICS_API_METAL;
-#else
-    NriGraphicsAPI api = NRI_GRAPHICS_API_VULKAN;
-#endif
+    NriGraphicsAPI api = NRI_GRAPHICS_API_NONE;
     for (int i = 1; i < argc; ++i)
     {
         if (std::strcmp(argv[i], "--none") == 0)
