@@ -17,8 +17,8 @@ struct FullscreenOut
 [shader("vertex")]
 FullscreenOut vsFullscreen(uint vertexId : SV_VertexID)
 {
-    // One triangle covering the screen (clockwise: draw it with culling off); uv (0,0) at the top-left on both APIs (NDC +Y is up).
-    const float2 uv = float2((vertexId << 1) & 2, vertexId & 2);
+    // Counter-clockwise fullscreen triangle in +Y-up NDC; uv (0,0) at the top-left on all APIs.
+    const float2 uv = float2(vertexId & 2, (vertexId << 1) & 2);
     FullscreenOut o;
     o.position = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
     o.uv = uv;
@@ -28,5 +28,7 @@ FullscreenOut vsFullscreen(uint vertexId : SV_VertexID)
 [shader("fragment")]
 float4 psPresent(FullscreenOut input, uniform PresentPush push) : SV_Target
 {
-    return Tex2D(push.imageSlot).Sample(Sampler(1 /* linear clamp */), input.uv);
+    const float3 hdr = Tex2D(push.imageSlot).Sample(Sampler(1 /* linear clamp */), input.uv).rgb;
+    // Reinhard tonemap in linear light; the sRGB swapchain applies the OETF.
+    return float4(hdr / (1.0 + hdr), 1.0);
 }

@@ -104,6 +104,7 @@ namespace NRI
             vkInit.vkDevice = static_cast<void*>(static_cast<VkDevice>(*devVK.getDevice()));
             vkInit.graphicsQueueFamily = devVK.getQueueIndex();
             vkInit.computeQueueFamily = devVK.getComputeQueueIndex();
+            vkInit.minorVersion = static_cast<uint8_t>(VK_API_VERSION_MINOR(devVK.getPhysicalDevice().getProperties().apiVersion));
             vkInit.hasAsyncCompute = devVK.hasAsyncComputeQueue();
             ok = m_impl->host.recreateVK(width, height, vkInit, errorCode);
 #endif
@@ -247,6 +248,13 @@ namespace NRI
             auto& cmdD3D12 = static_cast<CommandBufferD3D12&>(cmd);
             ID3D12GraphicsCommandList* list = cmdD3D12.getNativeCommandList();
             dispatch.d3d12CommandList = list;
+            const bool isComputeList = list && list->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+
+            // NVIDIA NRI maps Layout::SHADER_RESOURCE + AccessBits::SHADER_RESOURCE to
+            // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE on direct queues (and restores to it on exit).
+            const D3D12_RESOURCE_STATES srvState = isComputeList
+                ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                : (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
             auto prepD3D12 = [&](NrdNativeTextureDesc& dst, Texture2D* tex, bool isOutput)
             {
@@ -255,7 +263,7 @@ namespace NRI
                 auto* texD3D12 = static_cast<TextureD3D12*>(tex);
                 const D3D12_RESOURCE_STATES targetState = isOutput
                     ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                    : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    : srvState;
 
                 cmdD3D12.transitionTextureState(*texD3D12, targetState);
 

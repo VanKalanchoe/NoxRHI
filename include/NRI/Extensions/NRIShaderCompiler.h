@@ -25,8 +25,8 @@ NRI_API void NRI_CALL nriShaderCompilerSetDefine(NriShaderCompiler compiler, con
 NRI_API bool NRI_CALL nriShaderCompilerCanCompile(NriShaderCompiler compiler);
 NRI_API uint64_t NRI_CALL nriShaderCompilerSourceHash(NriShaderCompiler compiler, const char* path);
 
-// Returns true on success; caller supplies a buffer or passes outData = NULL to query outSize,
-// or uses nriFreeCompiledShader() on an allocated buffer via nriShaderCompilerCompileAlloc().
+// Compiles `path` and allocates a buffer via malloc into *outBytes (size in *outSize).
+// Caller must free *outBytes with nriFreeCompiledShaderBytes(). Returns NRI_SUCCESS on success.
 NRI_API NriResult NRI_CALL nriShaderCompilerCompile(NriShaderCompiler compiler, const char* path, char** outBytes, size_t* outSize);
 NRI_API void NRI_CALL nriFreeCompiledShaderBytes(char* bytes);
 

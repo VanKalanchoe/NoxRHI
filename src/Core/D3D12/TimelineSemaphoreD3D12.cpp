@@ -27,6 +27,9 @@ namespace NRI
 
     void TimelineSemaphoreD3D12::wait(uint64_t value) const
     {
+        if (m_fence->GetCompletedValue() >= value)
+            return;
+        std::lock_guard lock(m_waitMutex);
         if (m_fence->GetCompletedValue() < value)
         {
             ThrowIfFailed(m_fence->SetEventOnCompletion(value, m_event), "SetEventOnCompletion");

@@ -607,18 +607,23 @@ namespace NRI
     PipelineVK::BuildStats PipelineVK::FinishPendingBuilds()
     {
         BuildStats stats;
-        std::vector<PipelineVK*> pending;
-        {
-            std::lock_guard lock(s_pendingMutex);
-            pending.swap(s_pending);
-        }
         ShaderProgress* progress = GetShaderProgress();
-        for (PipelineVK* pipeline : pending)
+        for (;;)
         {
+            PipelineVK* pipeline = nullptr;
+            std::shared_ptr<AsyncBuild> async;
+            {
+                std::lock_guard lock(s_pendingMutex);
+                if (s_pending.empty())
+                    break;
+                pipeline = s_pending.front();
+                async = pipeline->m_async;
+            }
+            if (async)
             {
                 // Waiting with the progress window drawn and the OS answered (it is this thread's).
-                std::unique_lock lock(pipeline->m_async->Mutex);
-                while (!pipeline->m_async->Finished.wait_for(lock, std::chrono::milliseconds(30), [&] { return pipeline->m_async->Done; }))
+                std::unique_lock lock(async->Mutex);
+                while (!async->Finished.wait_for(lock, std::chrono::milliseconds(30), [&] { return async->Done; }))
                 {
                     lock.unlock();
                     if (progress && progress->OnIdle)
@@ -626,10 +631,22 @@ namespace NRI
                     lock.lock();
                 }
             }
+            bool stillAlive = false;
+            {
+                std::lock_guard lock(s_pendingMutex);
+                auto it = std::find(s_pending.begin(), s_pending.end(), pipeline);
+                if (it != s_pending.end())
+                {
+                    s_pending.erase(it);
+                    stillAlive = true;
+                }
+            }
+            if (!stillAlive)
+                continue;
             try
             {
                 pipeline->ensureBuilt();
-                ++(pipeline->m_async->Compiled ? stats.Compiled : stats.Parallel);
+                ++(async && async->Compiled ? stats.Compiled : stats.Parallel);
             }
             catch (const std::exception& e)
             {
@@ -1038,8 +1055,6 @@ namespace NRI
                 };
 
                 m_pipeline = vk::raii::Pipeline(m_deviceVK.getDevice(), nullptr, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
-
-                m_pipeline = vk::raii::Pipeline(m_deviceVK.getDevice(), nullptr, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
             }
         }
         else if (desc.type == PipelineType::Compute)
@@ -1143,6 +1158,7 @@ namespace NRI
             std::vector<uint32_t> missShaderIndices;
             std::vector<uint32_t> closestHitShaderIndices;
             std::vector<uint32_t> anyHitShaderIndices;
+            std::vector<uint32_t> callableShaderIndices;
 
             for (size_t i = 0; i < desc.shaders.size(); ++i)
             {
@@ -1165,6 +1181,8 @@ namespace NRI
                     closestHitShaderIndices.push_back(static_cast<uint32_t>(i));
                 else if (shaderDesc.stage == ShaderStage::AnyHit)
                     anyHitShaderIndices.push_back(static_cast<uint32_t>(i));
+                else if (shaderDesc.stage == ShaderStage::Callable)
+                    callableShaderIndices.push_back(static_cast<uint32_t>(i));
             }
 
             if (rayGenShaderIdx < 0)
@@ -1201,12 +1219,13 @@ namespace NRI
                 for (const auto& hg : desc.hitGroups)
                 {
                     m_hitShaderGroupIndices.push_back(static_cast<uint32_t>(groups.size()));
+                    const bool isProcedural = (hg.intersectionShaderIndex != ~0u);
                     groups.push_back(vk::RayTracingShaderGroupCreateInfoKHR{
-                        .type = vk::RayTracingShaderGroupTypeKHR::eTrianglesHitGroup,
+                        .type = isProcedural ? vk::RayTracingShaderGroupTypeKHR::eProceduralHitGroup : vk::RayTracingShaderGroupTypeKHR::eTrianglesHitGroup,
                         .generalShader = VK_SHADER_UNUSED_KHR,
                         .closestHitShader = (hg.closestHitShaderIndex != ~0u) ? hg.closestHitShaderIndex : VK_SHADER_UNUSED_KHR,
                         .anyHitShader = (hg.anyHitShaderIndex != ~0u) ? hg.anyHitShaderIndex : VK_SHADER_UNUSED_KHR,
-                        .intersectionShader = (hg.intersectionShaderIndex != ~0u) ? hg.intersectionShaderIndex : VK_SHADER_UNUSED_KHR
+                        .intersectionShader = isProcedural ? hg.intersectionShaderIndex : VK_SHADER_UNUSED_KHR
                     });
                 }
             }
@@ -1226,6 +1245,19 @@ namespace NRI
                         .intersectionShader = VK_SHADER_UNUSED_KHR
                     });
                 }
+            }
+
+            // 4. Callable groups
+            for (uint32_t callableIdx : callableShaderIndices)
+            {
+                m_callableShaderGroupIndices.push_back(static_cast<uint32_t>(groups.size()));
+                groups.push_back(vk::RayTracingShaderGroupCreateInfoKHR{
+                    .type = vk::RayTracingShaderGroupTypeKHR::eGeneral,
+                    .generalShader = callableIdx,
+                    .closestHitShader = VK_SHADER_UNUSED_KHR,
+                    .anyHitShader = VK_SHADER_UNUSED_KHR,
+                    .intersectionShader = VK_SHADER_UNUSED_KHR
+                });
             }
 
             vk::RayTracingPipelineCreateInfoKHR rayTracingPipelineCreateInfo{
@@ -1312,6 +1344,7 @@ namespace NRI
         case ImageFormat::R32_SFLOAT: return vk::Format::eR32Sfloat;
         case ImageFormat::R10G10B10A2_UNORM: return vk::Format::eA2B10G10R10UnormPack32;
         case ImageFormat::R16G16_SFLOAT: return vk::Format::eR16G16Sfloat;
+        case ImageFormat::R32G32_SFLOAT: return vk::Format::eR32G32Sfloat;
         case ImageFormat::R16G16B16A16_SFLOAT: return vk::Format::eR16G16B16A16Sfloat;
         case ImageFormat::R32G32B32A32_SFLOAT: return vk::Format::eR32G32B32A32Sfloat;
         case ImageFormat::R8_UNORM: return vk::Format::eR8Unorm;

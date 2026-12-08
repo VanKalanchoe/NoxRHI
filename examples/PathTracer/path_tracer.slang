@@ -18,7 +18,8 @@
 #endif
 
 static const float kPi = 3.14159265;
-static const float kMiss = 1.0e5;     // a miss's distance (finite: NRD guides must not hold INF; beyond the denoising range)
+static const float kMiss = 1.0e5;        // a miss's distance (finite: NRD guides must not hold INF; beyond the denoising range)
+static const float kMaxHalfDist = 65000.0; // max finite FP16 distance for R16_SFLOAT specularHitDistance (65504 overflows to +INF)
 
 struct Object
 {
@@ -82,6 +83,7 @@ struct Push
     property BufferRef<Object> objects { get { return BufferRef<Object>(objectsRef); } }
     property BufferRef<Vertex> vertices { get { return BufferRef<Vertex>(verticesRef); } }
     property RWBufferRef<float4> accumulation { get { return RWBufferRef<float4>(accumulationRef); } }
+    property BufferRef<float4> accumulationRead { get { return BufferRef<float4>(accumulationRef); } }
 };
 
 // --- random numbers -----------------------------------------------------------------------------------------------------------------
@@ -210,8 +212,8 @@ float3 SunSample(Frame frame, inout uint rng)
     return normalize(frame.sunDirection.xyz + (t * cos(phi) + b * sin(phi)) * (r * frame.sunDirection.w));
 }
 
-// The light leaving a secondary hit towards the ray that found it: diffuse sun light (one shadow ray) plus the sky as ambient, or the
-// sky itself on a miss.
+// The light leaving a secondary hit towards the ray that found it: diffuse sun + sky ambient, plus metallic sky reflection so
+// gold and chrome are not pitch black when seen in secondary bounces.
 float3 SecondaryRadiance(Push pc, Frame frame, float3 origin, float3 direction, Hit hit, inout uint rng)
 {
     if (hit.t >= kMiss)
@@ -221,7 +223,9 @@ float3 SecondaryRadiance(Push pc, Frame frame, float3 origin, float3 direction, 
     const float3 l = SunSample(frame, rng);
     const float noL = saturate(dot(hit.normal, l));
     const float3 sun = noL > 0.0 && Visible(pc, position, l) ? frame.sunIrradiance.rgb * (noL / kPi) : 0.0;
-    return albedo * (sun + Sky(hit.normal) * 0.6);
+    const float3 reflDir = reflect(direction, hit.normal);
+    const float3 metallicRefl = hit.baseColor * hit.metalness * Sky(reflDir);
+    return albedo * (sun + Sky(hit.normal) * 0.6) + metallicRefl;
 }
 
 // --- the path tracer ------------------------------------------------------------------------------------------------------------------
@@ -252,9 +256,14 @@ void csPathTrace(uint3 id : SV_DispatchThreadID, uniform Push pc)
     const float3 viewPosition = mul(frame.worldToView, float4(position, 1.0)).xyz;
     const float4 clip = mul(frame.viewToClip, float4(viewPosition, 1.0));
     const float4 clipPrev = mul(frame.worldToClipPrev, float4(position, 1.0));
-    const float2 uv = (float2(pixel) + 0.5) / size;
-    const float2 uvPrev = float2(clipPrev.x / clipPrev.w * 0.5 + 0.5, 0.5 - clipPrev.y / clipPrev.w * 0.5);
-    const float2 motion = uvPrev - uv; // (prevUv = uv + motion: NRD's and Streamline's convention, mvecScale 1)
+    float2 motion = float2(0.0, 0.0);
+    if (clip.w > 1e-5 && clipPrev.w > 1e-5)
+    {
+        // Both clip and clipPrev use non-jittered projections of the same hit point, so motion cancels jitter exactly.
+        const float2 uvCurr = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+        const float2 uvPrev = float2(clipPrev.x / clipPrev.w * 0.5 + 0.5, 0.5 - clipPrev.y / clipPrev.w * 0.5);
+        motion = uvPrev - uvCurr; // (prevUv = uv + motion: NRD's and Streamline's convention, mvecScale 1)
+    }
     const bool hit = primary.t < kMiss;
     const float viewZ = hit ? viewPosition.z : -kMiss; // (RH view: negative in front; NRD takes either sign)
 
@@ -297,52 +306,74 @@ void csPathTrace(uint3 id : SV_DispatchThreadID, uniform Push pc)
         // Specular bounce (GGX VNDF sampling: weight F * G2 / G1).
         {
             const float3 vt = float3(dot(v, t), dot(v, b), noV);
-            const float3 ht = SampleVisibleNormal(vt, alpha, float2(Random(rng), Random(rng)));
+            const float u1 = Random(rng), u2 = Random(rng);
+            const float3 ht = SampleVisibleNormal(vt, alpha, float2(u1, u2));
             const float3 h = t * ht.x + b * ht.y + n * ht.z;
-            const float3 l2 = reflect(-v, h);
-            const float noL2 = dot(n, l2);
-            if (noL2 > 0.0)
+            float3 l2 = reflect(-v, h);
+            float noL2 = dot(n, l2);
+            if (noL2 <= 0.0)
             {
-                const Hit h2 = Trace(pc, p, l2);
-                const float3 weight = FresnelSchlick(f0, dot(v, h)) * (SmithG2(a2, noL2, noV) / SmithG1(a2, noV));
-                specular += SecondaryRadiance(pc, frame, p, l2, h2, rng) * weight / max(specularAlbedo, 1e-3);
-                specularHit = h2.t;
+                // Grazing microfacet reflected below the geometric hemisphere: fall back to mirror reflection around n
+                // so NRD/DLSS-RR receive a finite upper-hemisphere hit distance instead of locking onto 0-distance dark speckles.
+                l2 = reflect(-v, n);
+                noL2 = max(dot(n, l2), 1e-4);
             }
-            else
-                specularHit = 0.0; // (a ray into the surface: NRD wants 0)
+            const Hit h2 = Trace(pc, p, l2);
+            const float3 weight = FresnelSchlick(f0, saturate(dot(v, h))) * (SmithG2(a2, noL2, noV) / SmithG1(a2, noV));
+            specular += SecondaryRadiance(pc, frame, p, l2, h2, rng) * weight / max(specularAlbedo, 1e-3);
+            specularHit = h2.t;
         }
         color = diffuse * diffuseAlbedo + specular * specularAlbedo;
     }
 
     const Targets targets = frame.storage;
-    // Reference: the running sum of this estimate (a fresh sum when the camera moved).
-    const uint index = pixel.y * frame.width + pixel.x;
-    const float4 sum = frame.accumulatedFrames == 0 ? float4(0, 0, 0, 0) : pc.accumulation.Load(index);
-    pc.accumulation.Store(index, sum + float4(color, 1.0));
+    const bool needGuides = (frame.guide != 0);
+    const bool needNrd = (frame.mode == 2) || needGuides;
+    const bool needRR = (frame.mode == 3) || needGuides;
+    const bool needViewZ = needNrd;
+    const bool needColor = (frame.mode == 1) || (frame.mode == 2) || (frame.mode == 3);
 
-    // DLSS-RR inputs.
-    Store(targets.color, pixel, float4(color, 1.0));
-    Store(targets.depth, pixel, float4(hit ? clip.z / clip.w : 0.0, 0, 0, 0)); // (reverse-Z: 1 at the near plane, 0 at infinity)
-    Store(targets.motion, pixel, float4(motion, 0, 0));
-    Store(targets.diffuseAlbedo, pixel, float4(diffuseAlbedo, 1.0));
-    Store(targets.specularAlbedo, pixel, float4(specularAlbedo, 1.0));
-    Store(targets.rrNormalRoughness, pixel, float4(primary.normal, primary.roughness));
-    Store(targets.specularHitDistance, pixel, float4(hit ? min(specularHit, kMiss) : 0.0, 0, 0, 0));
+    // Reference: only read/write the running accumulation buffer when in Reference mode.
+    if (frame.mode == 0)
+    {
+        const uint index = pixel.y * frame.width + pixel.x;
+        const float4 sum = frame.accumulatedFrames == 0 ? float4(0, 0, 0, 0) : pc.accumulation.Load(index);
+        pc.accumulation.Store(index, sum + float4(color, 1.0));
+    }
 
-    // NRD inputs.
-    Store(targets.viewZ, pixel, float4(viewZ, 0, 0, 0));
+    if (needViewZ)
+        Store(targets.viewZ, pixel, float4(viewZ, 0, 0, 0));
+    if (needColor)
+        Store(targets.color, pixel, float4(color, 1.0));
+
+    if (needNrd || needRR)
+    {
+        Store(targets.motion, pixel, float4(motion, 0, 0));
+        Store(targets.diffuseAlbedo, pixel, float4(diffuseAlbedo, 1.0));
+        Store(targets.specularAlbedo, pixel, float4(specularAlbedo, 1.0));
+    }
+
+    if (needRR)
+    {
+        // DLSS-RR / MetalFX 4 Denoised inputs (clamp hit distance <= 65000 so R16_SFLOAT never overflows to +INF).
+        Store(targets.depth, pixel, float4(hit && clip.w > 1e-5 ? clip.z / clip.w : 0.0, 0, 0, 0));
+        Store(targets.rrNormalRoughness, pixel, float4(primary.normal, primary.roughness));
+        Store(targets.specularHitDistance, pixel, float4(hit ? min(specularHit, kMaxHalfDist) : 0.0, 0, 0, 0));
+    }
+
+    if (needNrd)
+    {
 #ifdef NOX_HAS_NRD
-    Store(targets.normalRoughness, pixel, NRD_FrontEnd_PackNormalAndRoughness(primary.normal, primary.roughness, 0.0));
-    const float3 hitParams = frame.hitDistanceParams.xyz;
-    Store(targets.diffuse, pixel, REBLUR_FrontEnd_PackRadianceAndNormHitDist(diffuse, REBLUR_FrontEnd_GetNormHitDist(diffuseHit, viewZ, hitParams, 1.0), true));
-    Store(targets.specular, pixel, specularHit > 0.0
-        ? REBLUR_FrontEnd_PackRadianceAndNormHitDist(specular, REBLUR_FrontEnd_GetNormHitDist(specularHit, viewZ, hitParams, primary.roughness), true)
-        : float4(0, 0, 0, 0));
+        Store(targets.normalRoughness, pixel, NRD_FrontEnd_PackNormalAndRoughness(primary.normal, primary.roughness, 0.0));
+        const float3 hitParams = frame.hitDistanceParams.xyz;
+        Store(targets.diffuse, pixel, REBLUR_FrontEnd_PackRadianceAndNormHitDist(diffuse, REBLUR_FrontEnd_GetNormHitDist(diffuseHit, viewZ, hitParams, 1.0), true));
+        Store(targets.specular, pixel, REBLUR_FrontEnd_PackRadianceAndNormHitDist(specular, REBLUR_FrontEnd_GetNormHitDist(specularHit, viewZ, hitParams, primary.roughness), true));
 #else
-    Store(targets.normalRoughness, pixel, float4(primary.normal * 0.5 + 0.5, primary.roughness)); // (no NRD: a plain guide)
-    Store(targets.diffuse, pixel, float4(diffuse, diffuseHit));
-    Store(targets.specular, pixel, float4(specular, specularHit));
+        Store(targets.normalRoughness, pixel, float4(primary.normal * 0.5 + 0.5, primary.roughness));
+        Store(targets.diffuse, pixel, float4(diffuse, min(diffuseHit, kMaxHalfDist)));
+        Store(targets.specular, pixel, float4(specular, min(specularHit, kMaxHalfDist)));
 #endif
+    }
 }
 
 // --- composite: the mode's image (or a guide), tonemapped -------------------------------------------------------------------------------
@@ -365,19 +396,26 @@ void csComposite(uint3 id : SV_DispatchThreadID, uniform Push pc)
     bool tonemap = true;
     if (frame.guide == 0)
     {
-        const bool hit = abs(Read(targets.viewZ, pixel).x) < kMiss * 0.5;
         if (frame.mode == 0)
         {
-            const float4 sum = pc.accumulation.Load(pixel.y * frame.width + pixel.x);
+            const float4 sum = pc.accumulationRead.Load(pixel.y * frame.width + pixel.x);
             result = sum.rgb / max(sum.w, 1.0);
         }
-        else if (frame.mode == 2 && hit)
+        else if (frame.mode == 2)
         {
+            const bool hit = abs(Read(targets.viewZ, pixel).x) < kMiss * 0.5;
 #ifdef NOX_HAS_NRD
-            // NRD's output is demodulated: the material colours go back on (the noisy colour stays for the sky).
-            const float3 diffuse = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(Read(targets.nrdDiffuse, pixel)).rgb;
-            const float3 specular = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(Read(targets.nrdSpecular, pixel)).rgb;
-            result = diffuse * Read(targets.diffuseAlbedo, pixel).rgb + specular * Read(targets.specularAlbedo, pixel).rgb;
+            if (hit)
+            {
+                // NRD's output is demodulated: the material colours go back on (the noisy colour stays for the sky).
+                const float3 diffuse = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(Read(targets.nrdDiffuse, pixel)).rgb;
+                const float3 specular = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(Read(targets.nrdSpecular, pixel)).rgb;
+                result = diffuse * Read(targets.diffuseAlbedo, pixel).rgb + specular * Read(targets.specularAlbedo, pixel).rgb;
+            }
+            else
+            {
+                result = Read(targets.color, pixel).rgb;
+            }
 #else
             result = Read(targets.color, pixel).rgb;
 #endif
@@ -423,8 +461,8 @@ struct PresentPush
 [shader("vertex")]
 FullscreenOut vsFullscreen(uint vertexId : SV_VertexID)
 {
-    // One triangle covering the screen (clockwise: draw it with culling off); uv (0,0) at the top-left on both APIs (NDC +Y is up).
-    const float2 uv = float2((vertexId << 1) & 2, vertexId & 2);
+    // Counter-clockwise fullscreen triangle in +Y-up NDC; uv (0,0) at the top-left on all APIs.
+    const float2 uv = float2(vertexId & 2, (vertexId << 1) & 2);
     FullscreenOut o;
     o.position = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
     o.uv = uv;

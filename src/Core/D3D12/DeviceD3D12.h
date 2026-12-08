@@ -77,23 +77,7 @@ namespace NRI
         QueueTimelineValues getCompletedTimelineValues() const override;
 
         bool supportsMeshShaders() const override { return m_meshShaders; }
-        DeviceFeatures getFeatures() const override
-        {
-            DeviceFeatures f{};
-            f.rayQuery = true;
-            f.rayTracingPipelines = true;
-            f.hardwareRayTracing = true;
-            f.meshShaders = m_meshShaders;
-            f.sparseBuffers = supportsSparseBuffers();
-            f.multiDrawIndirectCount = true;
-            f.timestampQueries = true;
-            f.passBoundaryTimestampsOnly = false;
-            f.unifiedMemory = false;
-            f.shaderFloat16 = true;
-            f.shaderInt64 = true;
-            f.maxPushDataSize = 128;
-            return f;
-        }
+        DeviceFeatures getFeatures() const override { return m_features; }
 
         // ExecuteIndirect's command signature for indirect mesh draws: one D3D12_DISPATCH_MESH_ARGUMENTS (three uint32 group counts, the
         // same bytes as Vulkan's VkDrawMeshTasksIndirectCommandEXT) every `stride` bytes. Created once per stride, kept for the device.
@@ -137,11 +121,13 @@ namespace NRI
         ComPtr<ID3D12PipelineState> m_fillBufferPso;
         DWORD m_infoQueueCookie = 0;
 
+        std::mutex m_waitIdleMutex;
         ComPtr<ID3D12Fence> m_waitIdleFence;
         uint64_t m_waitIdleFenceValue = 0;
         HANDLE m_waitIdleEvent = nullptr;
 
-        // Per-queue retirement fences for timeline-safe deferred deletion
+        // Per-queue mutexes and retirement fences for timeline-safe deferred deletion
+        std::array<std::mutex, 3> m_queueMutexes;
         std::array<ComPtr<ID3D12Fence>, 3> m_retirementFences;
         std::array<std::atomic<uint64_t>, 3> m_submittedValues{};
 
@@ -151,5 +137,6 @@ namespace NRI
         bool m_dredEnabled = false;
         bool m_removalReported = false;
         bool m_meshShaders = false;
+        DeviceFeatures m_features{};
     };
 }

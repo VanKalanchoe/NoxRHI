@@ -337,6 +337,24 @@ namespace NRI
         m_pushGpuAddr = 0;
         m_hasViewport = false;
         m_hasScissor = false;
+        m_cullMode = CullMode::None;
+        m_frontFace = FrontFace::CounterClockWise;
+        m_polygonMode = PolygonMode::Fill;
+        m_depthTestEnable = false;
+        m_depthWriteEnable = false;
+        m_depthCompareOp = CompareOp::Always;
+        m_depthClampEnable = false;
+        m_depthBiasEnable = false;
+        m_depthBiasConstant = 0.0f;
+        m_depthBiasClamp = 0.0f;
+        m_depthBiasSlope = 0.0f;
+        m_sampleCount = 1;
+        m_alphaToCoverage = false;
+        m_alphaToOne = false;
+        m_rasterizerDiscard = false;
+        m_colorBlendEnable.fill(false);
+        m_colorBlendEquation.fill(ColorBlendEquation{});
+        m_colorWriteMask.fill(ColorComponent::All);
         m_debugLabelStack.clear();
         m_activeCbDebugDepth = 0;
         m_activeComputeEncDebugDepth = 0;
@@ -394,7 +412,7 @@ namespace NRI
             else if (ca.attachmentSwapchain)
             {
                 auto* scMtl = static_cast<SwapchainMTL*>(ca.attachmentSwapchain);
-                valid = scMtl->getDrawableTexture(scMtl->getCurrentImageIndex()) != nullptr;
+                valid = scMtl->getDrawableTexture(ca.resolveImageIndex) != nullptr;
                 targetFmt = scMtl->getPixelFormat();
                 targetSamples = 1;
             }
@@ -436,7 +454,7 @@ namespace NRI
             else if (ca.attachmentSwapchain)
             {
                 auto* scMtl = static_cast<SwapchainMTL*>(ca.attachmentSwapchain);
-                targetTex = scMtl->getDrawableTexture(scMtl->getCurrentImageIndex());
+                targetTex = scMtl->getDrawableTexture(ca.resolveImageIndex);
             }
             if (!targetTex)
                 continue;

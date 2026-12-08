@@ -9,6 +9,7 @@
 // Exit code 0 when nothing failed (a test the device cannot run is SKIP, not a failure).
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -39,7 +40,7 @@
 
 namespace
 {
-    int g_ValidationErrors = 0;
+    std::atomic<int> g_ValidationErrors{ 0 };
     bool g_Verbose = false;
     bool g_Finished = false;
     const char* g_Stage = "starting"; // what the program was doing, printed if it dies (a crash, terminate, or a library calling exit)
@@ -63,7 +64,6 @@ namespace
             std::fprintf(stderr, "[ShaderCompat] std::terminate (an exception nobody caught) while: %s\n", g_Stage);
             std::abort();
         });
-        std::signal(SIGABRT, [](int) { std::fprintf(stderr, "[ShaderCompat] abort() while: %s\n", g_Stage); });
 #ifdef _WIN32
         SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* info) -> LONG {
             std::fprintf(stderr, "[ShaderCompat] crashed (exception 0x%08lX) while: %s\n", info->ExceptionRecord->ExceptionCode, g_Stage);
@@ -76,7 +76,7 @@ namespace
     {
         if (level == NRI_LOG_ERROR)
         {
-            ++g_ValidationErrors;
+            g_ValidationErrors.fetch_add(1, std::memory_order_relaxed);
             std::fprintf(stderr, "[ShaderCompat][ERROR] %s\n", message);
         }
         else if (g_Verbose)
@@ -457,8 +457,14 @@ namespace
                 cmd.end(0);
                 m_Device.submitAndWait(cmd, 0);
 
+                if (m_CubeTlasSlot != ~0u && m_Api != NRI_GRAPHICS_API_VULKAN)
+                {
+                    m_Resources.unregisterBuffer(m_CubeTlasSlot);
+                    m_CubeTlasSlot = ~0u;
+                }
                 push.tlasAddress = m_CubeTlas.getDeviceAddress();
                 push.tlasSlot = nriRegisterAccelerationStructure(m_Resources.handle(), m_CubeTlas.handle(), ~0u);
+                m_CubeTlasSlot = push.tlasSlot;
                 m_CubeInstanceCount = instanceCount;
                 return true;
             }
@@ -561,8 +567,14 @@ namespace
                 cmd.end(0);
                 m_Device.submitAndWait(cmd, 0);
 
+                if (m_TlasSlot != ~0u && m_Api != NRI_GRAPHICS_API_VULKAN)
+                {
+                    m_Resources.unregisterBuffer(m_TlasSlot);
+                    m_TlasSlot = ~0u;
+                }
                 push.tlasAddress = m_Tlas.getDeviceAddress();
                 push.tlasSlot = nriRegisterAccelerationStructure(m_Resources.handle(), m_Tlas.handle(), ~0u);
+                m_TlasSlot = push.tlasSlot;
                 return true;
             }
             catch (const std::exception& e)
@@ -647,7 +659,10 @@ namespace
                 { cube.handle(), initState, rwState }, { vol.handle(), initState, rwState },
                 { u2Tex.handle(), initState, rwState }, { fTex.handle(), initState, rwState }
             };
-            cmd.resourceBarriers(toWrite, {});
+            const nri::BufferBarrierDesc zeroToWrite[1] = {
+                { m_Out.handle(), { NRI_ACCESS_TRANSFER_WRITE, NRI_STAGE_TRANSFER }, { NRI_ACCESS_SHADER_WRITE, NRI_STAGE_COMPUTE } }
+            };
+            cmd.resourceBarriers(toWrite, zeroToWrite);
             cmd.bindDescriptorHeaps(&m_Resources, &m_Samplers);
             cmd.bindPipeline(NRI_PIPELINE_BIND_POINT_COMPUTE, writePipe);
             Push wPush = m_BasePush;
@@ -681,16 +696,17 @@ namespace
             std::vector<uint32_t> out(7);
             std::memcpy(out.data(), m_Readback.map(0, 7 * 4), 7 * 4);
             m_Readback.unmap();
+            // Storage mip slots are never freed automatically by Texture destruction on any backend (including Vulkan).
+            m_Resources.unregisterTexture(cubeWrite);
+            m_Resources.unregisterTexture(volWrite);
+            m_Resources.unregisterTexture(u2Write);
+            m_Resources.unregisterTexture(fWrite);
             if (m_Api != NRI_GRAPHICS_API_VULKAN)
             {
                 m_Resources.unregisterTexture(cube.getDescriptorSlot());
                 m_Resources.unregisterTexture(vol.getDescriptorSlot());
                 m_Resources.unregisterTexture(u2Tex.getDescriptorSlot());
                 m_Resources.unregisterTexture(fTex.getDescriptorSlot());
-                m_Resources.unregisterTexture(cubeWrite);
-                m_Resources.unregisterTexture(volWrite);
-                m_Resources.unregisterTexture(u2Write);
-                m_Resources.unregisterTexture(fWrite);
             }
             return out;
         }
@@ -849,6 +865,7 @@ namespace
         nri::Buffer m_CubeVertices, m_CubeIndices, m_CubeInstances, m_CubeBlasStorage, m_CubeTlasStorage, m_CubeBlasScratch, m_CubeTlasScratch;
         nri::AccelerationStructure m_CubeBlas, m_CubeTlas;
         uint32_t m_CubeInstanceCount = 0;
+        uint32_t m_TlasSlot = ~0u, m_CubeTlasSlot = ~0u;
     };
 
     // --- The tests -----------------------------------------------------------------------------------------------------------------------
@@ -1605,7 +1622,7 @@ namespace
                 continue;
             Result result;
             std::string error;
-            const int errorsBefore = g_ValidationErrors;
+            const int errorsBefore = g_ValidationErrors.load(std::memory_order_relaxed);
             if ((test.graphics == 2 || test.graphics == 4) && !suite->SupportsMeshShaders())
             {
                 result.detail = "the device has no mesh shaders";
@@ -1637,7 +1654,7 @@ namespace
                 result.status = test.featureGated ? Status::Skip : Status::Fail;
                 result.detail = "pipeline: " + error.substr(0, 300);
             }
-            if (result.status == Status::Pass && g_ValidationErrors > errorsBefore)
+            if (result.status == Status::Pass && g_ValidationErrors.load(std::memory_order_relaxed) > errorsBefore)
             {
                 result.status = Status::Fail;
                 result.detail = "the results matched, but the API reported errors (see above)";
@@ -1714,10 +1731,17 @@ int main(int argc, char** argv)
         for (const auto& [entry, result] : results)
             failures += result.status == Status::Fail ? 1 : 0;
 
-    // The same test on both APIs must give the same answer (exactly for integer results; float results within what each was allowed).
+    // The same test on both APIs must give the same answer (exact for integer results; float-compared within tolerance otherwise).
     if (perApi.size() == 2)
     {
-        std::printf("\n=== Vulkan vs D3D12 ===\n");
+        auto apiLabel = [](NriGraphicsAPI api) -> const char* {
+            return api == NRI_GRAPHICS_API_D3D12 ? "D3D12"
+                 : api == NRI_GRAPHICS_API_METAL ? "Metal 4"
+                 : api == NRI_GRAPHICS_API_NONE ? "None" : "Vulkan";
+        };
+        const char* nameA = apiLabel(apis[0]);
+        const char* nameB = apiLabel(apis[1]);
+        std::printf("\n=== %s vs %s ===\n", nameA, nameB);
         for (const Test& test : tests)
         {
             const auto a = perApi[0].find(test.entry), b = perApi[1].find(test.entry);
@@ -1729,10 +1753,46 @@ int main(int argc, char** argv)
             {
                 if (!test.exactAcrossApis)
                 {
-                    verdict = "SAME";
-                    detail = "both within tolerance";
-                    if (test.entry == "csWave" && a->second.detail != b->second.detail)
-                        detail += " (" + a->second.detail + " vs " + b->second.detail + ": allowed)";
+                    if (test.entry == "csWave")
+                    {
+                        verdict = "SAME";
+                        detail = "both within tolerance";
+                        if (a->second.detail != b->second.detail)
+                            detail += " (" + a->second.detail + " vs " + b->second.detail + ": allowed)";
+                    }
+                    else if (a->second.raw.size() != b->second.raw.size())
+                    {
+                        verdict = "DIFF";
+                        ++failures;
+                        detail = "size mismatch: " + std::to_string(a->second.raw.size()) + " vs " + std::to_string(b->second.raw.size());
+                    }
+                    else
+                    {
+                        bool close = true;
+                        for (size_t i = 0; i < a->second.raw.size(); ++i)
+                        {
+                            if (a->second.raw[i] == b->second.raw[i])
+                                continue;
+                            const float fa = AsFloat(a->second.raw[i]), fb = AsFloat(b->second.raw[i]);
+                            if (!Near(fa, fb, 2e-2f, 2e-2f))
+                            {
+                                close = false;
+                                detail = "word " + std::to_string(i) + ": " + std::to_string(fa) + " (" + Hex(a->second.raw[i]) + ") vs " +
+                                         std::to_string(fb) + " (" + Hex(b->second.raw[i]) + ")";
+                                break;
+                            }
+                        }
+                        if (close)
+                        {
+                            verdict = "SAME";
+                            detail = "both within tolerance";
+                        }
+                        else
+                        {
+                            verdict = "DIFF";
+                            ++failures;
+                        }
+                    }
                 }
                 else if (a->second.raw == b->second.raw)
                     verdict = "SAME";
@@ -1749,12 +1809,13 @@ int main(int argc, char** argv)
                 }
             }
             else
-                detail = std::string("Vulkan ") + StatusText(a->second.status) + ", D3D12 " + StatusText(b->second.status);
+                detail = std::string(nameA) + " " + StatusText(a->second.status) + ", " + nameB + " " + StatusText(b->second.status);
             std::printf("  %s %-17s %s\n", verdict, test.entry.c_str(), detail.c_str());
         }
     }
 
-    std::printf("\n%s: %d failure(s)%s\n", failures == 0 ? "OK" : "FAILED", failures, g_ValidationErrors ? " (API errors were reported)" : "");
+    const int valErrors = g_ValidationErrors.load(std::memory_order_relaxed);
+    std::printf("\n%s: %d failure(s)%s\n", failures == 0 ? "OK" : "FAILED", failures, valErrors ? " (API errors were reported)" : "");
     g_Finished = true;
     return failures == 0 ? 0 : 1;
 }

@@ -133,6 +133,10 @@ namespace NRI
         m_cullMode = CullMode::Back;
         m_frontFace = FrontFace::CounterClockWise;
         m_polygonMode = PolygonMode::Fill;
+        m_rasterizationSamples = 1;
+        m_colorBlendEnable.fill(false);
+        m_colorBlendEquation.fill(ColorBlendEquation{});
+        m_colorWriteMask.fill(ColorComponent::All);
     }
 
     void CommandBufferD3D12::end(uint32_t index)
@@ -461,6 +465,7 @@ namespace NRI
             return;
         ensureGraphicsPipelineState();
         auto& d3dBuffer = static_cast<BufferD3D12&>(indirectBuffer);
+        transitionBufferState(d3dBuffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         m_cmdList->ExecuteIndirect(signature, drawCount, d3dBuffer.getNativeBuffer(), offset, nullptr, 0);
     }
 
@@ -540,7 +545,11 @@ namespace NRI
         auto* dstD3D12 = static_cast<BufferD3D12*>(&dstBuffer);
         transitionBufferState(*srcD3D12, D3D12_RESOURCE_STATE_COPY_SOURCE);
         transitionBufferState(*dstD3D12, D3D12_RESOURCE_STATE_COPY_DEST);
-        uint64_t size = region.size > 0 ? region.size : std::min(srcBuffer.getSize(), dstBuffer.getSize());
+        const uint64_t srcAvail = region.srcOffset < srcBuffer.getSize() ? (srcBuffer.getSize() - region.srcOffset) : 0;
+        const uint64_t dstAvail = region.dstOffset < dstBuffer.getSize() ? (dstBuffer.getSize() - region.dstOffset) : 0;
+        uint64_t size = region.size > 0 ? region.size : std::min(srcAvail, dstAvail);
+        if (size == 0)
+            return;
         m_cmdList->CopyBufferRegion(dstD3D12->getNativeBuffer(), region.dstOffset, srcD3D12->getNativeBuffer(), region.srcOffset, size);
     }
 
@@ -785,6 +794,9 @@ namespace NRI
 
     void CommandBufferD3D12::transferBarrier()
     {
+        // UAV barriers are illegal on COPY command lists (D3D12 guarantees in-order copy queue execution).
+        if (m_allocator.getCommandListType() == D3D12_COMMAND_LIST_TYPE_COPY)
+            return;
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         b.UAV.pResource = nullptr;

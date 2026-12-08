@@ -12,6 +12,9 @@ namespace NRI
 
     UpscalerExtension::~UpscalerExtension()
     {
+        // Streamline's slFreeResources frees GPU allocations synchronously; wait for idle first.
+        if (!m_metalFX && m_device && !m_device->isShuttingDown())
+            m_device->waitIdle();
         reset();
     }
 

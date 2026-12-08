@@ -92,24 +92,9 @@ namespace NRI
         {
             return m_surfaceFormat.format == vk::Format::eB8G8R8A8Srgb || m_surfaceFormat.format == vk::Format::eB8G8R8A8Unorm;
         }
-        DeviceFeatures getFeatures() const override
-        {
-            DeviceFeatures f{};
-            f.rayQuery = true;
-            f.rayTracingPipelines = true;
-            f.hardwareRayTracing = true;
-            f.meshShaders = supportsMeshShaders();
-            f.sparseBuffers = supportsSparseBuffers();
-            f.multiDrawIndirectCount = true;
-            f.timestampQueries = true;
-            f.passBoundaryTimestampsOnly = false;
-            f.unifiedMemory = false;
-            f.shaderFloat16 = true;
-            f.shaderInt64 = true;
-            f.maxPushDataSize = 128;
-            return f;
-        }
+        DeviceFeatures getFeatures() const override { return m_features; }
 
+        std::mutex& getQueueMutex(QueueType queue) { return m_queueMutexes[static_cast<size_t>(queue)]; }
         vk::raii::ImageView createImageView(vk::Image const& image, vk::Format format, vk::ImageAspectFlags aspectFlags, uint32_t mipLevels);
         uint32_t findMemoryType(uint32_t typeFilter, vk::MemoryPropertyFlags properties);
         void submitAndWait(CommandBuffer& cmdBuffer, uint32_t slotIndex) override;
@@ -173,6 +158,7 @@ namespace NRI
         bool m_headless = false;
         bool m_validationEnabled = false;
         std::string m_shaderCacheDir = "shader_cache";
+        DeviceFeatures m_features{};
         std::unique_ptr<StreamlineContext> m_streamline;
 
         vk::raii::Context m_context;
@@ -205,9 +191,8 @@ namespace NRI
         std::array<uint32_t, 3> m_sharedQueueFamilies{};
         uint32_t m_sharedQueueFamilyCount = 1;
         vk::raii::Fence m_submitFence = nullptr;
-        std::vector<vk::CommandBufferSubmitInfo> m_submitScratch;
-        std::vector<vk::SemaphoreSubmitInfo> m_waitScratch;
-        std::vector<vk::SemaphoreSubmitInfo> m_signalScratch;
+        std::array<std::mutex, 3> m_queueMutexes; // [Graphics, Transfer, Compute]
+        std::mutex m_sparseMutex;
 
         // Per-queue timeline semaphores for deferred resource deletion [Graphics, Transfer, Compute]
         std::array<vk::raii::Semaphore, 3> m_retirementSemaphores{ nullptr, nullptr, nullptr };

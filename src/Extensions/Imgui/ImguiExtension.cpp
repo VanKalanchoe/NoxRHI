@@ -303,7 +303,7 @@ float4 fragMain(VSOut input, uniform PushConstants pc) : SV_Target
         texDesc.mipLevels = 1;
         texDesc.sampleCount = 1;
         texDesc.usage = TextureUsage::ShaderResource;
-        texDesc.format = ImageFormat::RGBA8;
+        texDesc.format = m_linearColorOutput ? ImageFormat::SRGBA8 : ImageFormat::RGBA8;
         texDesc.sharedAcrossQueues = true;
 
         std::shared_ptr<Texture2D> tex(m_device->createTexture(texDesc));
@@ -391,8 +391,12 @@ float4 fragMain(VSOut input, uniform PushConstants pc) : SV_Target
 
         if (removed)
         {
-            m_device->enqueueDeferredDeletion([removed]() mutable
+            auto heap = m_resourceHeap;
+            const uint32_t oldSlot = removed->GetDescriptorIndexSlot();
+            m_device->enqueueDeferredDeletion([removed = std::move(removed), heap = std::move(heap), oldSlot]() mutable
             {
+                if (heap && oldSlot != ~0u)
+                    heap->unregisterTexture(oldSlot);
                 removed.reset();
             });
         }
@@ -421,8 +425,13 @@ float4 fragMain(VSOut input, uniform PushConstants pc) : SV_Target
             {
                 auto oldStg = std::move(geom.vtxStaging);
                 auto oldGpu = std::move(geom.vtxGpu);
-                m_device->enqueueDeferredDeletion([oldStg, oldGpu]() mutable
+                auto heap = m_resourceHeap;
+                const uint32_t oldSlot = geom.vtxSlot;
+                geom.vtxSlot = ~0u;
+                m_device->enqueueDeferredDeletion([oldStg = std::move(oldStg), oldGpu = std::move(oldGpu), heap = std::move(heap), oldSlot]() mutable
                 {
+                    if (heap && oldSlot != ~0u)
+                        heap->unregisterBuffer(oldSlot);
                     oldStg.reset();
                     oldGpu.reset();
                 });
@@ -471,6 +480,7 @@ float4 fragMain(VSOut input, uniform PushConstants pc) : SV_Target
 
     void ImguiExtension::copyData(CommandBuffer& cmd, const NriImguiDrawDataDesc& drawData)
     {
+        std::scoped_lock lock(m_mutex);
         FrameGeometry& geom = getOrCreateGeometry(drawData.viewportSlot, drawData.frameIndex);
 
         uint32_t totalVtx = 0;
@@ -527,7 +537,7 @@ float4 fragMain(VSOut input, uniform PushConstants pc) : SV_Target
             {
                 .buffer = geom.vtxGpu.get(),
                 .before = { AccessBits::TransferWrite, StageBits::Transfer },
-                .after = { AccessBits::ShaderRead, StageBits::Fragment | StageBits::Compute | StageBits::Task | StageBits::Mesh | StageBits::Vertex }
+                .after = { AccessBits::ShaderRead, StageBits::Vertex }
             }
         };
         cmd.resourceBarriers({}, barriers);
@@ -544,6 +554,7 @@ float4 fragMain(VSOut input, uniform PushConstants pc) : SV_Target
         if (fbWidth <= 0.0f || fbHeight <= 0.0f)
             return;
 
+        std::scoped_lock lock(m_mutex);
         FrameGeometry& geom = getOrCreateGeometry(drawData.viewportSlot, drawData.frameIndex);
         if (geom.activeVtxCount == 0 || geom.activeIdxCount == 0 || !geom.vtxGpu || !geom.idxGpu)
             return;

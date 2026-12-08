@@ -151,16 +151,46 @@ namespace NRI
         std::string line;
         while (std::getline(file, line))
         {
-            const size_t include = line.find("#include");
-            if (include == std::string::npos)
+            const size_t firstNonWs = line.find_first_not_of(" \t");
+            if (firstNonWs == std::string::npos)
+                continue;
+            const std::string_view trimmed(line.data() + firstNonWs, line.size() - firstNonWs);
+            if (trimmed.starts_with("//"))
                 continue;
 
-            const size_t begin = line.find('"', include);
-            const size_t end = begin == std::string::npos ? std::string::npos : line.find('"', begin + 1);
-            if (end == std::string::npos)
+            std::string included;
+            if (trimmed.starts_with("#include"))
+            {
+                const size_t q0 = trimmed.find('"');
+                const size_t q1 = q0 == std::string_view::npos ? std::string_view::npos : trimmed.find('"', q0 + 1);
+                if (q1 != std::string_view::npos)
+                {
+                    included = std::string(trimmed.substr(q0 + 1, q1 - q0 - 1));
+                }
+                else
+                {
+                    const size_t a0 = trimmed.find('<');
+                    const size_t a1 = a0 == std::string_view::npos ? std::string_view::npos : trimmed.find('>', a0 + 1);
+                    if (a1 != std::string_view::npos)
+                        included = std::string(trimmed.substr(a0 + 1, a1 - a0 - 1));
+                }
+            }
+            else if (trimmed.starts_with("import ") || trimmed.starts_with("import\t"))
+            {
+                size_t pos = trimmed.find_first_not_of(" \t", 6);
+                if (pos != std::string_view::npos)
+                {
+                    const size_t end = trimmed.find_first_of(" \t;/", pos);
+                    std::string mod(trimmed.substr(pos, end == std::string_view::npos ? std::string_view::npos : end - pos));
+                    for (char& ch : mod)
+                        if (ch == '.') ch = '/';
+                    included = mod + ".slang";
+                }
+            }
+
+            if (included.empty())
                 continue;
 
-            const std::string included = line.substr(begin + 1, end - begin - 1);
             std::filesystem::path resolved = source.parent_path() / included;
             for (const std::string& searchPath : searchPaths)
             {

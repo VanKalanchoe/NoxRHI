@@ -160,7 +160,9 @@ namespace NRI
                 auto* textureVK = static_cast<TextureVK*>(colorDesc.attachment);
                 mainView = textureVK->getNativeView();
                 
-                if (textureVK->getFormat() == vk::Format::eR32Sint || textureVK->getFormat() == vk::Format::eR32G32Uint) 
+                if (textureVK->getFormat() == vk::Format::eR32Sint ||
+                    textureVK->getFormat() == vk::Format::eR32G32Uint ||
+                    textureVK->getFormat() == vk::Format::eR32G32B32A32Uint)
                     isIntegerFormat = true;
             }
             else if (colorDesc.attachmentSwapchain)
@@ -207,11 +209,11 @@ namespace NRI
         }
 
         vk::RenderingAttachmentInfo depthAttachmentInfo{};
-        bool hasDepth = (desc.depthAttachment.attachment != nullptr || desc.depthAttachment.attachmentSwapchain != nullptr);
+        bool hasDepth = (desc.depthAttachment.attachment != nullptr);
 
         if (hasDepth)
         {
-            vk::ImageView depthView = dynamic_cast<TextureVK*>(desc.depthAttachment.attachment)->getNativeView();
+            vk::ImageView depthView = static_cast<TextureVK*>(desc.depthAttachment.attachment)->getNativeView();
 
             vk::ClearValue vkClearDepth = vk::ClearDepthStencilValue
             (
@@ -1210,6 +1212,14 @@ vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eDepthStencilA
             const uint32_t mipLevels = texture->getMipLevels();
             const uint32_t baseMip = desc.mipCount != 0 ? std::min(desc.mipOffset, mipLevels - 1) : 0;
             const uint32_t levelCount = desc.mipCount != 0 ? std::min(desc.mipCount, mipLevels - baseMip) : mipLevels;
+            vk::ImageAspectFlags aspectMask = vk::ImageAspectFlagBits::eColor;
+            if (texture->getUsage() == TextureUsage::DepthStencilAttachment)
+            {
+                aspectMask = vk::ImageAspectFlagBits::eDepth;
+                const vk::Format fmt = texture->getFormat();
+                if (fmt == vk::Format::eD32SfloatS8Uint || fmt == vk::Format::eD24UnormS8Uint)
+                    aspectMask |= vk::ImageAspectFlagBits::eStencil;
+            }
             m_imageBarrierScratch.push_back(vk::ImageMemoryBarrier2{
                 .srcStageMask = translateStageBits(desc.before.stages),
                 .srcAccessMask = translateAccessBits(desc.before.access),
@@ -1221,7 +1231,7 @@ vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eDepthStencilA
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = *texture->getNativeImage(),
                 .subresourceRange = {
-                    .aspectMask = texture->getUsage() == TextureUsage::DepthStencilAttachment ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
+                    .aspectMask = aspectMask,
                     .baseMipLevel = baseMip,
                     .levelCount = levelCount,
                     .baseArrayLayer = 0,

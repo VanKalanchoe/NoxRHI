@@ -181,6 +181,7 @@ namespace NRI
             }
             else
             {
+                NRI_ASSERT(m_allocatedImageCount < m_maxImageDescriptors, "DescriptorHeapVK: image descriptor heap exhausted!");
                 slot = m_allocatedImageCount++;
             }
             vkTex->setDescriptorIndexSlot(slot);
@@ -237,6 +238,7 @@ namespace NRI
         }
         else
         {
+            NRI_ASSERT(m_allocatedImageCount < m_maxImageDescriptors, "DescriptorHeapVK: image descriptor heap exhausted!");
             slot = m_allocatedImageCount++;
         }
         if (slot < m_imageSlotOwners.size())
@@ -313,6 +315,7 @@ namespace NRI
         }
         else
         {
+            NRI_ASSERT(m_allocatedBufferCount < m_maxBufferDescriptors, "DescriptorHeapVK: buffer descriptor heap exhausted!");
             slot = m_allocatedBufferCount++;
         }
 
@@ -338,23 +341,11 @@ namespace NRI
 
     void DescriptorHeapVK::unregisterBuffer(uint32_t slot)
     {
-        if (slot == ~0u)
+        if (slot == ~0u || slot >= m_maxBufferDescriptors)
             return;
-
-        vk::DeviceAddressRangeEXT nullAddressRange{.address = 0, .size = 0};
-
-        vk::ResourceDescriptorInfoEXT info{};
-        info.type = vk::DescriptorType::eStorageBuffer;
-        info.data.pAddressRange = &nullAddressRange;
-
-        vk::HostAddressRangeEXT hostRange
-        {
-            .address = static_cast<uint8_t*>(m_mappedPtr) + m_bufferHeapOffset + (m_bufferDescSize * slot),
-            .size = m_bufferDescSize
-        };
-
-        m_deviceVK.getDevice().writeResourceDescriptorsEXT(info, hostRange);
-
+        if (std::find(m_freeBufferSlots.begin(), m_freeBufferSlots.end(), slot) != m_freeBufferSlots.end())
+            return;
+        // Do not overwrite GPU-visible descriptor memory immediately while in-flight frames may still read it.
         m_freeBufferSlots.push_back(slot);
     }
 
@@ -369,8 +360,15 @@ namespace NRI
             }
             else
             {
+                NRI_ASSERT(m_allocatedBufferCount < m_maxBufferDescriptors, "DescriptorHeapVK: buffer descriptor heap exhausted!");
                 slot = m_allocatedBufferCount++;
             }
+        }
+        else
+        {
+            std::erase(m_freeBufferSlots, slot);
+            if (slot >= m_allocatedBufferCount)
+                m_allocatedBufferCount = slot + 1;
         }
 
         NRI_ASSERT(slot < m_maxBufferDescriptors, "DescriptorHeapVK: acceleration structure slot out of bounds!");

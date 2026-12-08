@@ -274,6 +274,9 @@ namespace nri
 
         if (m_ResourceHeap)
         {
+            const uint32_t primarySlot = texture->Handle.getDescriptorSlot();
+            if (primarySlot != ~0u)
+                m_ResourceHeap->unregisterTexture(primarySlot);
             for (uint32_t slot : texture->StorageSlots)
                 m_ResourceHeap->unregisterTexture(slot);
         }

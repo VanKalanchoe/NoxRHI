@@ -119,7 +119,7 @@ public:
         tlasBuild.flags = NRI_AS_BUILD_PREFER_FAST_BUILD;
         tlasBuild.instances = { 0, kMaxObjects };
         const NriAccelerationStructureBuildSizes tlasSizes = nriGetAccelerationStructureBuildSizes(host.device.handle(), &tlasBuild);
-        m_BlasScratch = host.device.createBuffer({ .size = blasSizes.buildScratchSize, .usage = NRI_BUFFER_USAGE_ACCELERATION_STRUCTURE_SCRATCH });
+        nri::Buffer blasScratch = host.device.createBuffer({ .size = blasSizes.buildScratchSize, .usage = NRI_BUFFER_USAGE_ACCELERATION_STRUCTURE_SCRATCH });
         for (uint32_t slot = 0; slot < nox::kFramesInFlight; ++slot)
         {
             m_Tlas[slot] = CreateAccelerationStructure(host, NRI_ACCELERATION_STRUCTURE_TOP_LEVEL, tlasSizes.accelerationStructureSize, m_TlasStorage[slot]);
@@ -133,22 +133,23 @@ public:
             const nri::ResourceState buildInput{ NRI_ACCESS_ACCELERATION_STRUCTURE_READ, NRI_STAGE_ACCELERATION_STRUCTURE_BUILD };
             const nri::ResourceState scratch{ NRI_ACCESS_ACCELERATION_STRUCTURE_READ | NRI_ACCESS_ACCELERATION_STRUCTURE_WRITE, NRI_STAGE_ACCELERATION_STRUCTURE_BUILD };
             std::vector<nri::BufferBarrierDesc> before = { { m_Vertices.handle(), shaderRead, buildInput }, { m_Indices.handle(), shaderRead, buildInput },
-                                                           { m_BlasScratch.handle(), {}, scratch } };
+                                                           { blasScratch.handle(), {}, scratch } };
             for (nri::Buffer& s : m_TlasScratch)
                 before.push_back({ s.handle(), {}, scratch });
             cmd.resourceBarriers({}, before);
-            nriCmdBuildAccelerationStructure(cmd.handle(), &blasBuild, m_BlasScratch.getDeviceAddress(), m_Blas.handle());
+            nriCmdBuildAccelerationStructure(cmd.handle(), &blasBuild, blasScratch.getDeviceAddress(), m_Blas.handle());
             nriCmdAccelerationStructureBarrier(cmd.handle(), NRI_AS_BARRIER_BUILD_TO_BUILD);
             const nri::BufferBarrierDesc after[2] = { { m_Vertices.handle(), buildInput, shaderRead }, { m_Indices.handle(), buildInput, shaderRead } };
             cmd.resourceBarriers({}, after);
         });
+        // blasScratch is released here once the static BLAS build has finished.
 
         // Each slot's TLAS is built once before a descriptor refers to it (D3D12: the SRV is created after the first build); the frames
         // rebuild it in place, at the same address.
         for (uint32_t slot = 0; slot < nox::kFramesInFlight; ++slot)
         {
-            Objects objectData{};
-            const uint32_t count = WriteScene(0.0f, objectData, m_InstanceBuffers[slot]);
+            const uint32_t count = WriteScene(0.0f, m_CachedObjects, m_InstanceBuffers[slot]);
+            m_CachedObjectCount = count;
             host.Submit([&](nri::CommandBuffer& cmd) {
                 NriAccelerationStructureBuildDesc build{};
                 build.type = NRI_ACCELERATION_STRUCTURE_TOP_LEVEL;
@@ -158,6 +159,7 @@ public:
                 nriCmdAccelerationStructureBarrier(cmd.handle(), NRI_AS_BARRIER_BUILD_TO_SHADER_READ);
             });
             m_TlasRef[slot] = host.TlasRef(m_Tlas[slot]);
+            m_SlotBuiltTime[slot] = 0.0f;
         }
 
         m_Frame.Create(host);
@@ -203,8 +205,14 @@ public:
         if (!m_Paused)
             m_AnimTime += frame.deltaTime;
 
-        Objects objectData{};
-        const uint32_t sceneObjects = WriteScene(m_AnimTime, objectData, m_InstanceBuffers[frame.frameSlot]);
+        const uint32_t slot = frame.frameSlot;
+        const bool needRebuild = (m_SlotBuiltTime[slot] != m_AnimTime);
+        if (needRebuild)
+        {
+            m_CachedObjectCount = WriteScene(m_AnimTime, m_CachedObjects, m_InstanceBuffers[slot]);
+            m_SlotBuiltTime[slot] = m_AnimTime;
+        }
+        const uint32_t objectCount = m_CachedObjectCount;
 
         const float orbit = m_AnimTime * 0.07f;
         const nox::Float3 eye{ std::sin(orbit) * 13.0f, 6.5f, std::cos(orbit) * 13.0f };
@@ -213,34 +221,41 @@ public:
         frameData.cameraPosition = { eye.x, eye.y, eye.z, 1 };
         const nox::Float3 sun = nox::Normalize({ std::cos(m_AnimTime * 0.2f) * 0.8f, 1.0f, std::sin(m_AnimTime * 0.2f) * 0.8f });
         frameData.sunDirection = { sun.x, sun.y, sun.z, 0 };
-        frameData.objectCount = sceneObjects;
+        frameData.objectCount = objectCount;
         frameData.aoRays = m_AoRays;
         frameData.frameIndex = uint32_t(frame.frameNumber);
         frameData.shadowsOn = m_Shadows ? 1 : 0;
 
-        const Push push{ m_Frame.Write(frame.frameSlot, frameData), m_Objects.Write(frame.frameSlot, objectData), m_VerticesRef, m_TlasRef[frame.frameSlot] };
-        const uint32_t objectCount = sceneObjects, slot = frame.frameSlot;
+        const Push push{ m_Frame.Write(slot, frameData), m_Objects.Write(slot, m_CachedObjects), m_VerticesRef, m_TlasRef[slot] };
 
         char status[96];
         std::snprintf(status, sizeof(status), "shadows %s, AO rays %u (S / A)", m_Shadows ? "on" : "off", m_AoRays);
         host.SetStatus(status);
 
-        // --- rebuild this slot's TLAS, then draw ---
-        graph.AddPass("BuildTLAS", nri::RGPassFlags::NeverCull,
-            [](nri::RGBuilder&) {},
-            [this, slot, objectCount](nri::RGPassContext& ctx) {
-                NriAccelerationStructureBuildDesc build{};
-                build.type = NRI_ACCELERATION_STRUCTURE_TOP_LEVEL;
-                build.flags = NRI_AS_BUILD_PREFER_FAST_BUILD;
-                build.instances = { m_InstanceBuffers[slot].getDeviceAddress(), objectCount };
-                nriCmdBuildAccelerationStructure(ctx.Cmd().handle(), &build, m_TlasScratch[slot].getDeviceAddress(), m_Tlas[slot].handle());
-                nriCmdAccelerationStructureBarrier(ctx.Cmd().handle(), NRI_AS_BARRIER_BUILD_TO_SHADER_READ);
-            });
+        // --- rebuild this slot's TLAS when the scene moved, linked into the RenderGraph DAG ---
+        const nri::RGBuffer tlasBuf = graph.ImportBuffer("TLAS", m_TlasStorage[slot]);
+        if (needRebuild)
+        {
+            graph.AddPass("BuildTLAS", nri::RGPassFlags::None,
+                [&](nri::RGBuilder& b) {
+                    b.Write(tlasBuf, nri::RGBufferAccess::AccelerationStructureBuild);
+                },
+                [this, slot, objectCount](nri::RGPassContext& ctx) {
+                    NriAccelerationStructureBuildDesc build{};
+                    build.type = NRI_ACCELERATION_STRUCTURE_TOP_LEVEL;
+                    build.flags = NRI_AS_BUILD_PREFER_FAST_BUILD;
+                    build.instances = { m_InstanceBuffers[slot].getDeviceAddress(), objectCount };
+                    nriCmdBuildAccelerationStructure(ctx.Cmd().handle(), &build, m_TlasScratch[slot].getDeviceAddress(), m_Tlas[slot].handle());
+                    nriCmdAccelerationStructureBarrier(ctx.Cmd().handle(), NRI_AS_BARRIER_BUILD_TO_SHADER_READ);
+                });
+        }
 
         const nri::RGTexture depth = graph.CreateTexture("Depth", { .Format = NRI_FORMAT_NONE, .Usage = NRI_TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT });
         graph.AddPass("Scene", nri::RGPassFlags::Raster,
             [&](nri::RGBuilder& b) {
-                b.SwapchainTarget(host.swapchain, frame.imageIndex, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_STORE, { 0.35f, 0.45f, 0.62f, 1.0f });
+                b.Read(tlasBuf, nri::RGBufferAccess::AccelerationStructureRead);
+                // Linear sky clear color matching Reinhard-tonemapped sky radiance (~0.26, 0.31, 0.40) for sRGB swapchain.
+                b.SwapchainTarget(host.swapchain, frame.imageIndex, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_STORE, { 0.22f, 0.30f, 0.44f, 1.0f });
                 b.DepthTarget(depth, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_DONT_CARE, { 0.0f, 0 });
                 b.SetRenderArea(frame.extent);
             },
@@ -262,7 +277,8 @@ public:
         }
         if (!std::strcmp(argv[index], "--ao") && index + 1 < argc)
         {
-            m_AoRays = uint32_t(std::atoi(argv[index + 1]));
+            const int requested = std::atoi(argv[index + 1]);
+            m_AoRays = uint32_t(std::clamp(requested, 0, 32));
             return 2;
         }
         return 0;
@@ -292,17 +308,19 @@ public:
         }
         m_Blas.reset();
         m_BlasStorage.reset();
-        m_BlasScratch.reset();
         m_Vertices.reset();
         m_Indices.reset();
     }
 
 private:
-    nri::Buffer m_Vertices, m_Indices, m_BlasStorage, m_BlasScratch;
+    nri::Buffer m_Vertices, m_Indices, m_BlasStorage;
     nri::AccelerationStructure m_Blas;
     nri::AccelerationStructure m_Tlas[nox::kFramesInFlight];
     nri::Buffer m_TlasStorage[nox::kFramesInFlight], m_TlasScratch[nox::kFramesInFlight], m_InstanceBuffers[nox::kFramesInFlight];
     uint64_t m_TlasRef[nox::kFramesInFlight]{};
+    float m_SlotBuiltTime[nox::kFramesInFlight]{};
+    Objects m_CachedObjects{};
+    uint32_t m_CachedObjectCount = 0;
     uint64_t m_VerticesRef = 0;
     nox::FrameConstants<Frame> m_Frame;
     nox::FrameConstants<Objects> m_Objects;

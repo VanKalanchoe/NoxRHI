@@ -219,23 +219,19 @@ namespace NRI
             return static_cast<uint8_t*>(info.pMappedData) + offset;
         }
 
-        // Fallback fallback if eMapped wasn't provided for some reason
-        return m_allocatedBuffer.buffer.getAllocation().map();
+        // Fallback if eMapped wasn't provided for some reason
+        void* mapped = m_allocatedBuffer.buffer.getAllocation().map();
+        if (mapped)
+            m_manuallyMapped = true;
+        return mapped ? static_cast<uint8_t*>(mapped) + offset : nullptr;
     }
 
     void BufferVK::unmap()
     {
-        if (m_sparsePageSize != 0)
+        if (m_sparsePageSize != 0 || !m_manuallyMapped)
             return;
-        vma::AllocationInfo info = m_allocatedBuffer.buffer.getAllocation().getInfo();
-
-        //  If VMA is managing a persistent mapping via flags, do NOT unmap it manually!
-        // VMA will cleanly unmap it during the destruction of the underlying handle.
-        if (info.pMappedData)
-        {
-            return;
-        }
 
         m_allocatedBuffer.buffer.getAllocation().unmap();
+        m_manuallyMapped = false;
     }
 }

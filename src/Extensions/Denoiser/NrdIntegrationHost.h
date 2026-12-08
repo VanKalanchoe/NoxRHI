@@ -62,6 +62,7 @@ namespace NRI
         void* vkDevice = nullptr;
         uint32_t graphicsQueueFamily = 0;
         uint32_t computeQueueFamily = 0;
+        uint8_t minorVersion = 3;
         bool hasAsyncCompute = false;
     };
 

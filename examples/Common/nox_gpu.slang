@@ -134,7 +134,7 @@ uint NoxCheckedIndex(uint index, uint count, uint line)
 #define NoxIndex(index, count) NoxCheckedIndex(uint(index), uint(count), __LINE__)
 #else
 #define NOX_CHECK(condition, a, b) do { } while (false)
-#define NoxIndex(index, count) (index)
+#define NoxIndex(index, count) (uint(index))
 #endif
 
 // One byte of a buffer of packed bytes (DXIL has no uint8_t: four bytes per word, little-endian, as the CPU wrote them).

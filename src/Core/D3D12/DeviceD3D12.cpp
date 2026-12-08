@@ -250,7 +250,8 @@ namespace NRI
                      opts.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_2 ? "Tier 2" : "Tier 3+");
 
         D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
-        if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5))))
+        const bool hasOpts5 = SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)));
+        if (hasOpts5)
         {
             NRI_LOG_INFO("RT Pipeline Properties: tier={}, recordStride={}, tableAlign={}",
                          opts5.RaytracingTier == D3D12_RAYTRACING_TIER_NOT_SUPPORTED ? "off" :
@@ -258,6 +259,28 @@ namespace NRI
                          D3D12_RAYTRACING_SHADER_RECORD_BYTE_ALIGNMENT,
                          D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT);
         }
+
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 opts1{};
+        const bool hasOpts1 = SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opts1, sizeof(opts1)));
+        D3D12_FEATURE_DATA_D3D12_OPTIONS4 opts4{};
+        const bool hasOpts4 = SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &opts4, sizeof(opts4)));
+        D3D12_FEATURE_DATA_ARCHITECTURE1 arch1{};
+        const bool hasArch1 = SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch1, sizeof(arch1)));
+
+        m_features = {};
+        m_features.hardwareRayTracing = hasOpts5 && opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_0;
+        m_features.rayTracingPipelines = m_features.hardwareRayTracing;
+        m_features.rayQuery = hasOpts5 && opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+        m_features.meshShaders = supportsMeshShaders();
+        m_features.sparseBuffers = supportsSparseBuffers();
+        m_features.multiDrawIndirectCount = true;
+        m_features.timestampQueries = true;
+        m_features.passBoundaryTimestampsOnly = false;
+        m_features.unifiedMemory = hasArch1 && (arch1.UMA != FALSE);
+        m_features.shaderFloat16 = hasOpts4 && (opts4.Native16BitShaderOpsSupported != FALSE);
+        m_features.shaderInt64 = hasOpts1 && (opts1.Int64ShaderOps != FALSE);
+        m_features.waveSize = hasOpts1 ? opts1.WaveLaneCountMin : 0u;
+        m_features.maxPushDataSize = 252; // 63 DWORDs at b0, space0 in m_globalRootSignature
 
         D3D12_FEATURE_DATA_D3D12_OPTIONS7 opts7{};
         if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opts7, sizeof(opts7))))
@@ -615,10 +638,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (!m_waitIdleFence || !m_waitIdleEvent)
             return;
 
-        auto waitQueue = [this](ID3D12CommandQueue* queue)
+        std::lock_guard waitLock(m_waitIdleMutex);
+        auto waitQueue = [this](ID3D12CommandQueue* queue, size_t queueIdx)
         {
             if (!queue)
                 return;
+            std::lock_guard queueLock(m_queueMutexes[queueIdx]);
             m_waitIdleFenceValue++;
             queue->Signal(m_waitIdleFence.Get(), m_waitIdleFenceValue);
             if (m_waitIdleFence->GetCompletedValue() < m_waitIdleFenceValue)
@@ -628,13 +653,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
             }
         };
 
-        waitQueue(m_directQueue.Get());
-        waitQueue(m_computeQueue.Get());
-        waitQueue(m_copyQueue.Get());
+        waitQueue(m_directQueue.Get(), static_cast<size_t>(QueueType::Graphics));
+        waitQueue(m_computeQueue.Get(), static_cast<size_t>(QueueType::Compute));
+        waitQueue(m_copyQueue.Get(), static_cast<size_t>(QueueType::Transfer));
     }
 
     void DeviceD3D12::signalRetirementFence(QueueType queue)
     {
+        // Caller holds m_queueMutexes[idx] so fetch_add + Queue::Signal remain strictly monotonic.
         const size_t idx = static_cast<size_t>(queue);
         ID3D12CommandQueue* targetQueue = m_directQueue.Get();
         if (queue == QueueType::Compute && m_computeQueue)
@@ -670,15 +696,18 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return completed;
     }
 
-    void DeviceD3D12::submitAndWait(CommandBuffer& cmdBuffer, uint32_t slotIndex)
+    void DeviceD3D12::submitAndWait(CommandBuffer& cmdBuffer, uint32_t /*slotIndex*/)
     {
         auto* cmdD3D12 = dynamic_cast<CommandBufferD3D12*>(&cmdBuffer);
         if (!cmdD3D12)
             return;
 
-        ID3D12CommandList* lists[] = { cmdD3D12->getNativeCommandList() };
-        m_directQueue->ExecuteCommandLists(1, lists);
-        signalRetirementFence(QueueType::Graphics);
+        {
+            std::lock_guard queueLock(m_queueMutexes[static_cast<size_t>(QueueType::Graphics)]);
+            ID3D12CommandList* lists[] = { cmdD3D12->getNativeCommandList() };
+            m_directQueue->ExecuteCommandLists(1, lists);
+            signalRetirementFence(QueueType::Graphics);
+        }
         if (auto temps = cmdD3D12->takeTempBuffers(); !temps.empty())
             enqueueDeferredDeletion([temps = std::move(temps)]() mutable { temps.clear(); });
         waitIdle();
@@ -686,14 +715,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
     }
 
     void DeviceD3D12::submitCommandBuffers(std::span<CommandBuffer* const> cmdBuffers, Swapchain& swapchain,
-                                           uint32_t frameIndex, uint32_t imageIndex, std::span<const TimelinePoint> timelineWaits)
+                                           uint32_t frameIndex, uint32_t /*imageIndex*/, std::span<const TimelinePoint> timelineWaits)
     {
-        for (const auto& w : timelineWaits)
-        {
-            if (auto* fence = dynamic_cast<TimelineSemaphoreD3D12*>(w.semaphore))
-                m_directQueue->Wait(fence->getNativeFence(), w.value);
-        }
-
         std::vector<ID3D12CommandList*> lists;
         lists.reserve(cmdBuffers.size());
         for (auto* cb : cmdBuffers)
@@ -702,12 +725,20 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 lists.push_back(cmdD3D12->getNativeCommandList());
         }
 
-        if (!lists.empty())
         {
-            m_directQueue->ExecuteCommandLists(static_cast<UINT>(lists.size()), lists.data());
+            std::lock_guard queueLock(m_queueMutexes[static_cast<size_t>(QueueType::Graphics)]);
+            for (const auto& w : timelineWaits)
+            {
+                if (auto* fence = dynamic_cast<TimelineSemaphoreD3D12*>(w.semaphore))
+                    m_directQueue->Wait(fence->getNativeFence(), w.value);
+            }
+            if (!lists.empty())
+            {
+                m_directQueue->ExecuteCommandLists(static_cast<UINT>(lists.size()), lists.data());
+            }
+            static_cast<SwapchainD3D12&>(swapchain).signalFrame(m_directQueue.Get(), frameIndex);
+            signalRetirementFence(QueueType::Graphics);
         }
-        static_cast<SwapchainD3D12&>(swapchain).signalFrame(m_directQueue.Get(), frameIndex);
-        signalRetirementFence(QueueType::Graphics);
         for (auto* cb : cmdBuffers)
         {
             if (auto* cmdD3D12 = dynamic_cast<CommandBufferD3D12*>(cb))
@@ -716,6 +747,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     enqueueDeferredDeletion([temps = std::move(temps)]() mutable { temps.clear(); });
             }
         }
+        stampPendingDeletions();
     }
 
     void DeviceD3D12::submit(QueueType queue, std::span<CommandBuffer* const> cmdBuffers,
@@ -734,29 +766,33 @@ void main(uint3 tid : SV_DispatchThreadID) {
             effectiveQueue = QueueType::Transfer;
         }
 
-        for (const auto& w : waits)
-        {
-            if (auto* fence = dynamic_cast<TimelineSemaphoreD3D12*>(w.semaphore))
-                targetQueue->Wait(fence->getNativeFence(), w.value);
-        }
-
         std::vector<ID3D12CommandList*> lists;
+        lists.reserve(cmdBuffers.size());
         for (auto* cb : cmdBuffers)
         {
             if (auto* cmdD3D12 = dynamic_cast<CommandBufferD3D12*>(cb))
                 lists.push_back(cmdD3D12->getNativeCommandList());
         }
 
-        if (!lists.empty())
-            targetQueue->ExecuteCommandLists(static_cast<UINT>(lists.size()), lists.data());
-
-        for (const auto& s : signals)
         {
-            if (auto* fence = dynamic_cast<TimelineSemaphoreD3D12*>(s.semaphore))
-                targetQueue->Signal(fence->getNativeFence(), s.value);
-        }
+            std::lock_guard queueLock(m_queueMutexes[static_cast<size_t>(effectiveQueue)]);
+            for (const auto& w : waits)
+            {
+                if (auto* fence = dynamic_cast<TimelineSemaphoreD3D12*>(w.semaphore))
+                    targetQueue->Wait(fence->getNativeFence(), w.value);
+            }
 
-        signalRetirementFence(effectiveQueue);
+            if (!lists.empty())
+                targetQueue->ExecuteCommandLists(static_cast<UINT>(lists.size()), lists.data());
+
+            for (const auto& s : signals)
+            {
+                if (auto* fence = dynamic_cast<TimelineSemaphoreD3D12*>(s.semaphore))
+                    targetQueue->Signal(fence->getNativeFence(), s.value);
+            }
+
+            signalRetirementFence(effectiveQueue);
+        }
         for (auto* cb : cmdBuffers)
         {
             if (auto* cmdD3D12 = dynamic_cast<CommandBufferD3D12*>(cb))
@@ -765,6 +801,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     enqueueDeferredDeletion([temps = std::move(temps)]() mutable { temps.clear(); });
             }
         }
+        stampPendingDeletions();
     }
 
     std::unique_ptr<Swapchain> DeviceD3D12::createSwapchain(const SwapchainDesc& desc)

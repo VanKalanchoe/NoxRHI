@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -242,7 +243,8 @@ namespace nri
             .usage = desc.usage,
             .format = desc.format,
             .directFormat = desc.directFormat,
-            .sharedAcrossQueues = desc.sharedAcrossQueues
+            .sharedAcrossQueues = desc.sharedAcrossQueues,
+            .depth = desc.depth
         };
         return nriEstimateTextureBytes(&cDesc);
     }
@@ -324,6 +326,7 @@ namespace nri
 
         uint32_t getWidth() const { return nriGetTextureWidth(m_handle); }
         uint32_t getHeight() const { return nriGetTextureHeight(m_handle); }
+        uint32_t getDepth() const { return nriGetTextureDepth(m_handle); }
         uint32_t getMipLevels() const { return nriGetTextureMipLevels(m_handle); }
         uint32_t getArrayLayers() const { return nriGetTextureArrayLayers(m_handle); }
         TextureUsage getUsage() const { return nriGetTextureUsage(m_handle); }
@@ -561,11 +564,20 @@ namespace nri
 
         void beginRendering(const RenderDesc& desc)
         {
-            std::vector<NriRenderAttachDesc> colorVec;
-            colorVec.reserve(desc.colorAttachments.size());
-            for (const auto& a : desc.colorAttachments)
+            constexpr size_t kInlineMax = 8;
+            std::array<NriRenderAttachDesc, kInlineMax> colorStack{};
+            std::vector<NriRenderAttachDesc> colorHeap;
+            NriRenderAttachDesc* colorDst = colorStack.data();
+            const size_t colorCount = desc.colorAttachments.size();
+            if (colorCount > kInlineMax)
             {
-                colorVec.push_back(NriRenderAttachDesc{
+                colorHeap.resize(colorCount);
+                colorDst = colorHeap.data();
+            }
+            for (size_t i = 0; i < colorCount; ++i)
+            {
+                const auto& a = desc.colorAttachments[i];
+                colorDst[i] = NriRenderAttachDesc{
                     .attachmentSwapchain = a.attachmentSwapchain,
                     .attachment = a.attachment,
                     .resolve = a.resolve,
@@ -575,12 +587,12 @@ namespace nri
                     .storeOp = a.storeOp,
                     .clearColor = a.clearColor,
                     .clearDepth = a.clearDepth
-                });
+                };
             }
             NriRenderDesc cDesc{
                 .renderArea = desc.renderArea,
-                .colorAttachments = colorVec.data(),
-                .colorAttachmentCount = static_cast<uint32_t>(colorVec.size()),
+                .colorAttachments = colorCount > 0 ? colorDst : nullptr,
+                .colorAttachmentCount = static_cast<uint32_t>(colorCount),
                 .depthAttachment = NriRenderAttachDesc{
                     .attachmentSwapchain = desc.depthAttachment.attachmentSwapchain,
                     .attachment = desc.depthAttachment.attachment,

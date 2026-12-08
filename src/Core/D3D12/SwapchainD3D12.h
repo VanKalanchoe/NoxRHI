@@ -34,6 +34,7 @@ namespace NRI
         ComPtr<IDXGISwapChain4> m_swapChain;
         std::vector<std::unique_ptr<TextureD3D12>> m_backBuffers;
         uint32_t m_bufferCount = 3;
+        bool m_tearingSupported = false;
 
         ComPtr<ID3D12Fence> m_frameFence;
         HANDLE m_frameFenceEvent = nullptr;

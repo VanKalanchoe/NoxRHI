@@ -142,6 +142,19 @@ namespace NRI
         return true;
     }
 
+    // Resolves effective 2D array slice count across Vulkan, D3D12, and Metal:
+    // - 3D textures (depth > 1): 1 slice
+    // - Cubemaps: accepts either face count (6, 12, ...) or cube count (default 1 -> 6 faces)
+    inline uint32_t resolveTextureArrayLayers(const TextureDesc& desc)
+    {
+        if (desc.depth > 1)
+            return 1u;
+        const uint32_t layers = std::max(1u, desc.arrayLayers);
+        if (desc.isCubeMap)
+            return (layers >= 6u && (layers % 6u) == 0u) ? layers : (layers * 6u);
+        return layers;
+    }
+
     // What a texture costs in device memory: the mip chain of every layer, without the driver's alignment (images are
     // their own allocations, so this is what the memory categories account for).
     inline uint64_t estimateTextureBytes(const TextureDesc& desc)
@@ -165,8 +178,9 @@ namespace NRI
             depth /= 2;
         }
 
-        const uint64_t layers = desc.depth > 1 ? 1u : (desc.isCubeMap ? 6u * desc.arrayLayers : desc.arrayLayers);
-        return bytes * std::max<uint64_t>(layers, 1);
+        const uint64_t layers = resolveTextureArrayLayers(desc);
+        const uint64_t samples = std::max<uint64_t>(desc.sampleCount, 1);
+        return bytes * layers * samples;
     }
 
     class Texture

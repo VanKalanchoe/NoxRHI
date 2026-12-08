@@ -197,8 +197,9 @@ namespace NRI
     FrameResult SwapchainVK::acquireNextImage(uint32_t frameIndex, uint32_t& outImageIndex)
     {
         auto& device = m_deviceVK.getDevice();
+        const size_t slot = frameIndex % MAX_FRAMES_IN_FLIGHT;
 
-        auto fenceResult = device.waitForFences(*m_inFlightFences[frameIndex], vk::True, UINT64_MAX);
+        auto fenceResult = device.waitForFences(*m_inFlightFences[slot], vk::True, UINT64_MAX);
         if (fenceResult != vk::Result::eSuccess)
         {
             throw std::runtime_error("failed to wait for fence!");
@@ -207,11 +208,22 @@ namespace NRI
         vk::Result result = vk::Result::eSuccess;
         uint32_t imageIndex = 0;
         if (m_hooks)
+        {
             result = static_cast<vk::Result>(reinterpret_cast<PFN_vkAcquireNextImageKHR>(m_hooks->vkAcquireNextImageKHR)(
-                static_cast<VkDevice>(*device), m_hookedSwapchain, UINT64_MAX, static_cast<VkSemaphore>(*m_presentCompleteSemaphores[frameIndex]),
+                static_cast<VkDevice>(*device), m_hookedSwapchain, UINT64_MAX, static_cast<VkSemaphore>(*m_presentCompleteSemaphores[slot]),
                 VK_NULL_HANDLE, &imageIndex));
+        }
         else
-            std::tie(result, imageIndex) = m_swapChain.acquireNextImage(UINT64_MAX, *m_presentCompleteSemaphores[frameIndex], nullptr);
+        {
+            try
+            {
+                std::tie(result, imageIndex) = m_swapChain.acquireNextImage(UINT64_MAX, *m_presentCompleteSemaphores[slot], nullptr);
+            }
+            catch (const vk::OutOfDateKHRError&)
+            {
+                return FrameResult::ResizeRequired;
+            }
+        }
 
         if (result == vk::Result::eErrorOutOfDateKHR)
         {
@@ -219,18 +231,18 @@ namespace NRI
         }
         if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR)
         {
-            assert(result == vk::Result::eTimeout || result == vk::Result::eNotReady);
             throw std::runtime_error("failed to acquire swap chain image!");
         }
 
         outImageIndex = imageIndex;
 
-        device.resetFences(*m_inFlightFences[frameIndex]);
+        device.resetFences(*m_inFlightFences[slot]);
         return FrameResult::Success;
     }
 
-    FrameResult SwapchainVK::present(uint32_t frameIndex, uint32_t imageIndex)
+    FrameResult SwapchainVK::present(uint32_t /*frameIndex*/, uint32_t imageIndex)
     {
+        std::lock_guard queueLock(m_deviceVK.getQueueMutex(QueueType::Graphics));
         auto& queue = m_deviceVK.getQueue();
 
         const vk::SwapchainKHR swapchain = getNativeSwapchain();
@@ -245,17 +257,31 @@ namespace NRI
 
         vk::Result result = vk::Result::eSuccess;
         if (m_hooks) // (Streamline's present: runs its presentCommon())
+        {
             result = static_cast<vk::Result>(reinterpret_cast<PFN_vkQueuePresentKHR>(m_hooks->vkQueuePresentKHR)(
                 static_cast<VkQueue>(*queue), reinterpret_cast<const VkPresentInfoKHR*>(&presentInfoKHR)));
+        }
         else
-            result = queue.presentKHR(presentInfoKHR);
-        
+        {
+            try
+            {
+                result = queue.presentKHR(presentInfoKHR);
+            }
+            catch (const vk::OutOfDateKHRError&)
+            {
+                return FrameResult::ResizeRequired;
+            }
+        }
+
         if ((result == vk::Result::eSuboptimalKHR) || (result == vk::Result::eErrorOutOfDateKHR))
         {
             return FrameResult::ResizeRequired;
         }
-
-        assert(result == vk::Result::eSuccess);
+        if (result != vk::Result::eSuccess)
+        {
+            NRI_LOG_ERROR("SwapchainVK::present failed with VkResult {}", static_cast<int>(result));
+            return FrameResult::ResizeRequired;
+        }
         return FrameResult::Success;
     }
 }

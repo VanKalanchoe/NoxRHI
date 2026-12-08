@@ -30,6 +30,11 @@ namespace NRI
             throw std::runtime_error("SwapchainD3D12: HWND is null");
         }
 
+        BOOL allowTearing = FALSE;
+        if (auto factory = m_deviceD3D12.getNativeFactory())
+            factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing));
+        m_tearingSupported = (allowTearing == TRUE);
+
         DXGI_SWAP_CHAIN_DESC1 swapChainDesc{};
         swapChainDesc.Width = m_extent.width;
         swapChainDesc.Height = m_extent.height;
@@ -42,7 +47,7 @@ namespace NRI
         swapChainDesc.Scaling = DXGI_SCALING_STRETCH;
         swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         swapChainDesc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
-        swapChainDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        swapChainDesc.Flags = m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 
         // With Streamline (manual hooking) the swapchain comes from its proxy factory (slUpgradeInterface): the swapchain is then its proxy,
         // and Present / GetBuffer / GetCurrentBackBufferIndex -- mandatory hooks -- go through it, which runs its presentCommon() every frame.
@@ -125,7 +130,7 @@ namespace NRI
     {
         UINT syncInterval = m_desc.VSync ? 1 : 0;
         // (no vsync, no tearing: Present(0, 0) -- the compositor shows the newest frame, as Vulkan's MAILBOX)
-        UINT flags = (!m_desc.VSync && m_desc.AllowTearing) ? DXGI_PRESENT_ALLOW_TEARING : 0;
+        UINT flags = (!m_desc.VSync && m_desc.AllowTearing && m_tearingSupported) ? DXGI_PRESENT_ALLOW_TEARING : 0;
         HRESULT hr = m_swapChain->Present(syncInterval, flags);
 
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)

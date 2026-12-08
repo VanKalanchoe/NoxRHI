@@ -288,7 +288,7 @@ namespace NRI
         vkDesc.vkPhysicalDevice = static_cast<VKHandle>(vkInit.vkPhysicalDevice);
         vkDesc.queueFamilies = queueFamilies;
         vkDesc.queueFamilyNum = queueFamilyCount;
-        vkDesc.minorVersion = 4;
+        vkDesc.minorVersion = vkInit.minorVersion;
         vkDesc.callbackInterface.MessageCallback = &onNvNriMessage;
         vkDesc.callbackInterface.AbortExecution = &onNvNriAbort;
 

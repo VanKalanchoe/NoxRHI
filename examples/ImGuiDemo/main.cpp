@@ -1,21 +1,21 @@
 #define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
-#ifdef __APPLE__
-#include <SDL3/SDL_metal.h>
-#endif
 
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -24,7 +24,15 @@
 #include <NRIHPP/imgui_impl_noxrhi.h>
 #include <NRIRenderGraph/RenderGraph.h>
 
-static int g_validationErrors = 0;
+#include "../Common/ExampleWindow.h"
+
+static std::atomic<int> g_validationErrors{ 0 };
+
+static float srgbToLinear(float c)
+{
+    c = std::clamp(c, 0.0f, 1.0f);
+    return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
 
 static void NRI_CALL onNriLog(NriLogLevel level, const char* message, void* userData)
 {
@@ -32,7 +40,7 @@ static void NRI_CALL onNriLog(NriLogLevel level, const char* message, void* user
     const char* tag = level == NRI_LOG_ERROR ? "ERROR" : level == NRI_LOG_WARN ? "WARN" : "INFO";
     std::fprintf(stderr, "[ImGuiDemo][%s] %s\n", tag, message);
     if (level == NRI_LOG_ERROR)
-        ++g_validationErrors;
+        g_validationErrors.fetch_add(1, std::memory_order_relaxed);
 }
 
 static void onRgLog(nri::RGLogLevel level, std::string_view message, void* userData)
@@ -41,32 +49,7 @@ static void onRgLog(nri::RGLogLevel level, std::string_view message, void* userD
     const char* tag = level == nri::RGLogLevel::Error ? "ERROR" : level == nri::RGLogLevel::Warn ? "WARN" : "INFO";
     std::fprintf(stderr, "[ImGuiDemo][RG][%s] %.*s\n", tag, static_cast<int>(message.size()), message.data());
     if (level == nri::RGLogLevel::Error)
-        ++g_validationErrors;
-}
-
-static nri::NativeWindowHandle getWindowHandle(SDL_Window* window, NriGraphicsAPI api
-#ifdef __APPLE__
-    , SDL_MetalView* outMetalView
-#endif
-)
-{
-    nri::NativeWindowHandle handle{};
-#ifdef _WIN32
-    (void)api;
-    handle.type = NRI_WINDOW_SYSTEM_WIN32;
-    handle.hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
-#elif defined(__APPLE__)
-    if (api == NRI_GRAPHICS_API_METAL)
-    {
-        *outMetalView = SDL_Metal_CreateView(window);
-        handle.type = NRI_WINDOW_SYSTEM_METAL;
-        handle.hwnd = *outMetalView ? SDL_Metal_GetLayer(*outMetalView) : nullptr;
-    }
-#else
-    (void)window;
-    (void)api;
-#endif
-    return handle;
+        g_validationErrors.fetch_add(1, std::memory_order_relaxed);
 }
 
 namespace
@@ -90,10 +73,12 @@ namespace
 
     struct ProfilerState
     {
+        std::mutex mutex;
         nri::GpuProfiler* profiler = nullptr;
         uint32_t activeSlot = 0;
         std::array<FrameTimingSlot, kFramesInFlight> slots{};
 
+        bool hasValidGpuSample = false;
         double lastGpuFrameMs = 0.0;
         std::vector<std::pair<std::string, double>> lastPassTimesMs;
     };
@@ -103,6 +88,7 @@ namespace
         auto* ps = static_cast<ProfilerState*>(userData);
         if (!ps || !ps->profiler || !ps->profiler->isSupported())
             return;
+        std::lock_guard<std::mutex> lock(ps->mutex);
 
         ps->activeSlot = frameSlot % kFramesInFlight;
         ps->profiler->beginFrame(ps->activeSlot);
@@ -137,7 +123,10 @@ namespace
         uint64_t frameStart = 0;
         uint64_t frameEnd = 0;
         if (lookupTicks(completed.frameBeginQuery, frameStart) && lookupTicks(completed.frameEndQuery, frameEnd))
+        {
             ps->lastGpuFrameMs = ticksToMs(frameStart, frameEnd);
+            ps->hasValidGpuSample = true;
+        }
 
         ps->lastPassTimesMs.clear();
         for (const auto& p : completed.passes)
@@ -159,6 +148,7 @@ namespace
         auto* ps = static_cast<ProfilerState*>(userData);
         if (!ps || !ps->profiler || !ps->profiler->isSupported())
             return;
+        std::lock_guard<std::mutex> lock(ps->mutex);
         ps->profiler->resetQueries(cmd);
         const uint32_t pairId = ps->profiler->allocateQueryPair();
         if (pairId != NRI_GPU_PROFILER_INVALID_QUERY_ID)
@@ -174,6 +164,7 @@ namespace
         auto* ps = static_cast<ProfilerState*>(userData);
         if (!ps || !ps->profiler || !ps->profiler->isSupported())
             return;
+        std::lock_guard<std::mutex> lock(ps->mutex);
         const uint32_t endId = ps->slots[ps->activeSlot].frameEndQuery;
         if (endId != NRI_GPU_PROFILER_INVALID_QUERY_ID)
             ps->profiler->writeTimestamp(cmd, endId);
@@ -184,6 +175,7 @@ namespace
         auto* ps = static_cast<ProfilerState*>(userData);
         if (!ps || !ps->profiler || !ps->profiler->isSupported())
             return;
+        std::lock_guard<std::mutex> lock(ps->mutex);
         auto& slot = ps->slots[ps->activeSlot];
         const uint32_t pairId = ps->profiler->allocateQueryPair();
         slot.openPassIndices.push_back(slot.passes.size());
@@ -197,6 +189,7 @@ namespace
         auto* ps = static_cast<ProfilerState*>(userData);
         if (!ps || !ps->profiler || !ps->profiler->isSupported())
             return;
+        std::lock_guard<std::mutex> lock(ps->mutex);
         auto& slot = ps->slots[ps->activeSlot];
         if (slot.openPassIndices.empty())
             return;
@@ -208,11 +201,8 @@ namespace
 
     struct AppState
     {
-        SDL_Window* window = nullptr;
-#ifdef __APPLE__
-        SDL_MetalView metalView = nullptr;
-#endif
-        NriGraphicsAPI api = NRI_GRAPHICS_API_NONE;
+        nox::Window window;
+        NriGraphicsAPI api = nox::DefaultGraphicsAPI();
         int width = 1280;
         int height = 720;
         int maxFrames = -1;
@@ -227,12 +217,14 @@ namespace
         bool showDemoWindow = true;
         bool enableDockSpace = true;
         bool enableViewports = true;
-        std::array<float, 3> clearColor{ 0.08f, 0.10f, 0.14f };
+        std::array<float, 3> clearColor{ 0.14f, 0.17f, 0.23f }; // sRGB picker values (converted to linear for sRGB swapchain clear)
 
         std::array<double, kMetricWindow> cpuHistoryMs{};
         std::array<double, kMetricWindow> gpuHistoryMs{};
-        size_t metricIndex = 0;
-        size_t metricCount = 0;
+        size_t cpuMetricIndex = 0;
+        size_t cpuMetricCount = 0;
+        size_t gpuMetricIndex = 0;
+        size_t gpuMetricCount = 0;
         std::chrono::steady_clock::time_point lastFrameTime = std::chrono::steady_clock::now();
 
         nri::Device device;
@@ -270,9 +262,9 @@ static void initImGui(AppState& state)
     }
 
     if (state.api == NRI_GRAPHICS_API_METAL)
-        ImGui_ImplSDL3_InitForMetal(state.window);
+        ImGui_ImplSDL3_InitForMetal(state.window.Handle());
     else
-        ImGui_ImplSDL3_InitForOther(state.window);
+        ImGui_ImplSDL3_InitForOther(state.window.Handle());
     ImGui_ImplNoxRHI_Init({
         .device = &state.device,
         .resourceHeap = &state.resourceHeap,
@@ -310,6 +302,8 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
             state->vsync = true;
         else if (std::strcmp(argv[i], "--viewport-test") == 0)
             state->viewportTest = true;
+        else if (std::strcmp(argv[i], "--none") == 0)
+            state->api = NRI_GRAPHICS_API_NONE;
         else if (std::strcmp(argv[i], "--vk") == 0 || std::strcmp(argv[i], "--vulkan") == 0)
             state->api = NRI_GRAPHICS_API_VULKAN;
         else if (std::strcmp(argv[i], "--dx12") == 0 || std::strcmp(argv[i], "--d3d12") == 0)
@@ -326,18 +320,10 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
         return SDL_APP_FAILURE;
     }
 
-    SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-#ifdef __APPLE__
-    if (state->api == NRI_GRAPHICS_API_METAL)
-        winFlags |= SDL_WINDOW_METAL;
-#endif
-    state->window = SDL_CreateWindow("NoxRHI ImGuiDemo (NRIImgui Extension)", state->width, state->height, winFlags);
-    if (!state->window)
-    {
-        std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+    if (!state->window.Create("NoxRHI ImGuiDemo (NRIImgui Extension)", state->width, state->height, state->api))
         return SDL_APP_FAILURE;
-    }
-    SDL_GetWindowSizeInPixels(state->window, &state->width, &state->height);
+    state->width = state->window.PixelWidth();
+    state->height = state->window.PixelHeight();
 
     try
     {
@@ -348,11 +334,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
 #endif
         nri::DeviceDesc devDesc{};
         devDesc.api = state->api;
-#ifdef __APPLE__
-        devDesc.window = getWindowHandle(state->window, state->api, &state->metalView);
-#else
-        devDesc.window = getWindowHandle(state->window, state->api);
-#endif
+        devDesc.window = state->window.NativeHandle();
         devDesc.enableValidation = kEnableValidation;
         devDesc.shaderCacheDir = "shader_cache_imgui";
         devDesc.logCallback = onNriLog;
@@ -423,12 +405,12 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
     if (event->type == SDL_EVENT_QUIT)
         return SDL_APP_SUCCESS;
     if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-        event->window.windowID == SDL_GetWindowID(state->window))
+        event->window.windowID == state->window.Id())
         return SDL_APP_SUCCESS;
     if ((event->type == SDL_EVENT_WINDOW_RESIZED || event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event->type == SDL_EVENT_WINDOW_RESTORED) &&
-        event->window.windowID == SDL_GetWindowID(state->window))
+        event->window.windowID == state->window.Id())
     {
-        SDL_GetWindowSizeInPixels(state->window, &state->width, &state->height);
+        state->window.GetPixelSize(state->width, state->height);
         state->needsResize = true;
     }
     return SDL_APP_CONTINUE;
@@ -438,53 +420,34 @@ SDL_AppResult SDL_AppIterate(void* appstate)
 {
     auto* state = static_cast<AppState*>(appstate);
     if (state->maxFrames >= 0 && static_cast<int>(state->frameNumber) >= state->maxFrames)
-        return g_validationErrors > 0 ? SDL_APP_FAILURE : SDL_APP_SUCCESS;
+        return g_validationErrors.load(std::memory_order_relaxed) > 0 ? SDL_APP_FAILURE : SDL_APP_SUCCESS;
 
     try
     {
-        const auto now = std::chrono::steady_clock::now();
-        const double dtMs = std::chrono::duration<double, std::milli>(now - state->lastFrameTime).count();
-        state->lastFrameTime = now;
-        if (state->frameNumber > 0)
-        {
-            state->cpuHistoryMs[state->metricIndex] = dtMs;
-            state->gpuHistoryMs[state->metricIndex] = state->profilerState.lastGpuFrameMs;
-            state->metricIndex = (state->metricIndex + 1) % kMetricWindow;
-            state->metricCount = std::min(state->metricCount + 1, kMetricWindow);
-        }
-
-        double cpuAvgMs = 0.0;
-        double gpuAvgMs = 0.0;
-        if (state->metricCount > 0)
-        {
-            for (size_t i = 0; i < state->metricCount; ++i)
-            {
-                cpuAvgMs += state->cpuHistoryMs[i];
-                gpuAvgMs += state->gpuHistoryMs[i];
-            }
-            cpuAvgMs /= static_cast<double>(state->metricCount);
-            gpuAvgMs /= static_cast<double>(state->metricCount);
-        }
-        const double fps = cpuAvgMs > 0.001 ? 1000.0 / cpuAvgMs : 0.0;
-
         if (state->resizeTest && state->frameNumber == 4)
         {
-            SDL_SetWindowSize(state->window, 1024, 680);
-            state->width = 1024;
-            state->height = 680;
+            state->window.SetLogicalSize(1024, 680);
+            state->width = state->window.PixelWidth();
+            state->height = state->window.PixelHeight();
             state->needsResize = true;
         }
 
-        const bool minimized = (SDL_GetWindowFlags(state->window) & SDL_WINDOW_MINIMIZED) != 0;
-        if (minimized || state->width <= 0 || state->height <= 0)
+        if (state->window.IsMinimized() || state->width <= 0 || state->height <= 0)
         {
-            state->lastFrameTime = std::chrono::steady_clock::now();
             SDL_Delay(16);
+            state->lastFrameTime = std::chrono::steady_clock::now();
             return SDL_APP_CONTINUE;
         }
 
         if (state->needsResize)
         {
+            state->window.GetPixelSize(state->width, state->height);
+            if (state->width <= 0 || state->height <= 0)
+            {
+                SDL_Delay(16);
+                state->lastFrameTime = std::chrono::steady_clock::now();
+                return SDL_APP_CONTINUE;
+            }
             state->device.waitIdle();
             state->renderGraph.ReleaseResources();
             state->swapchain.reset();
@@ -496,7 +459,14 @@ SDL_AppResult SDL_AppIterate(void* appstate)
             state->needsResize = false;
         }
 
-        state->device.beginFrame(state->frameNumber);
+        const nri::Extent2D extent = state->swapchain.getExtent();
+        if (extent.width == 0 || extent.height == 0)
+        {
+            state->needsResize = true;
+            SDL_Delay(16);
+            state->lastFrameTime = std::chrono::steady_clock::now();
+            return SDL_APP_CONTINUE;
+        }
 
         const uint32_t frameSlot = state->frameNumber % kFramesInFlight;
         uint32_t imageIndex = 0;
@@ -505,6 +475,38 @@ SDL_AppResult SDL_AppIterate(void* appstate)
             state->needsResize = true;
             return SDL_APP_CONTINUE;
         }
+
+        state->device.beginFrame(state->frameNumber);
+
+        const auto now = std::chrono::steady_clock::now();
+        const double dtMs = std::chrono::duration<double, std::milli>(now - state->lastFrameTime).count();
+        state->lastFrameTime = now;
+        if (state->frameNumber > 0)
+        {
+            state->cpuHistoryMs[state->cpuMetricIndex] = dtMs;
+            state->cpuMetricIndex = (state->cpuMetricIndex + 1) % kMetricWindow;
+            state->cpuMetricCount = std::min(state->cpuMetricCount + 1, kMetricWindow);
+            if (state->profilerState.hasValidGpuSample)
+            {
+                state->gpuHistoryMs[state->gpuMetricIndex] = state->profilerState.lastGpuFrameMs;
+                state->gpuMetricIndex = (state->gpuMetricIndex + 1) % kMetricWindow;
+                state->gpuMetricCount = std::min(state->gpuMetricCount + 1, kMetricWindow);
+            }
+        }
+
+        double cpuAvgMs = 0.0;
+        for (size_t i = 0; i < state->cpuMetricCount; ++i)
+            cpuAvgMs += state->cpuHistoryMs[i];
+        if (state->cpuMetricCount > 0)
+            cpuAvgMs /= static_cast<double>(state->cpuMetricCount);
+
+        double gpuAvgMs = 0.0;
+        for (size_t i = 0; i < state->gpuMetricCount; ++i)
+            gpuAvgMs += state->gpuHistoryMs[i];
+        if (state->gpuMetricCount > 0)
+            gpuAvgMs /= static_cast<double>(state->gpuMetricCount);
+
+        const double fps = cpuAvgMs > 0.001 ? 1000.0 / cpuAvgMs : 0.0;
 
         ImGui_ImplNoxRHI_NewFrame();
         ImGui_ImplSDL3_NewFrame();
@@ -532,16 +534,17 @@ SDL_AppResult SDL_AppIterate(void* appstate)
         ImGui::SetNextWindowSize(ImVec2(440.0f, 265.0f), ImGuiCond_FirstUseEver);
         if (ImGui::Begin("NoxRHI Telemetry"))
         {
-            const char* apiLabel = (state->api == NRI_GRAPHICS_API_D3D12) ? "Direct3D 12"
-                                 : (state->api == NRI_GRAPHICS_API_VULKAN) ? "Vulkan"
-                                 : (state->api == NRI_GRAPHICS_API_METAL) ? "Metal 4"
+            const NriGraphicsAPI activeApi = state->device.getAPI();
+            const char* apiLabel = (activeApi == NRI_GRAPHICS_API_D3D12) ? "Direct3D 12"
+                                 : (activeApi == NRI_GRAPHICS_API_VULKAN) ? "Vulkan"
+                                 : (activeApi == NRI_GRAPHICS_API_METAL) ? "Metal 4"
                                  : "None (No-GPU)";
             ImGui::Text("Backend API: %s", apiLabel);
             ImGui::Text("Renderer: NRIImgui Extension (Zero native API code in app)");
             ImGui::Separator();
-            ImGui::Text("FPS (avg %zu): %.1f", state->metricCount, fps);
+            ImGui::Text("FPS (avg %zu): %.1f", state->cpuMetricCount, fps);
             ImGui::Text("CPU Frame Avg: %.3f ms", cpuAvgMs);
-            ImGui::Text("GPU Avg: %.3f ms (instant: %.3f ms)", gpuAvgMs, state->profilerState.lastGpuFrameMs);
+            ImGui::Text("GPU Avg (%zu): %.3f ms (instant: %.3f ms)", state->gpuMetricCount, gpuAvgMs, state->profilerState.lastGpuFrameMs);
 
             if (!state->profilerState.lastPassTimesMs.empty())
             {
@@ -564,17 +567,16 @@ SDL_AppResult SDL_AppIterate(void* appstate)
         ImGui::Render();
         const NriImguiDrawDataDesc mainDrawData = ImGui_ImplNoxRHI_PrepareDrawData(ImGui::GetDrawData(), frameSlot);
 
-        const nri::Extent2D extent = state->swapchain.getExtent();
-        if (extent.width == 0 || extent.height == 0)
-        {
-            state->needsResize = true;
-            SDL_Delay(16);
-            return SDL_APP_CONTINUE;
-        }
         state->renderGraph.Reset({ state->frameNumber, extent, extent });
 
-        state->renderGraph.AddPass("ImGuiUpload", nri::RGPassFlags::NeverCull,
-            [](nri::RGBuilder&) {},
+        // Two-phase ImGui rendering (matching NVIDIA NRI): upload dynamic geometry outside any render pass, then draw inside the swapchain pass.
+        // DependsOn keeps ImGuiUpload alive and strictly ordered before ImGuiOverlay without allocating synthetic dummy buffers;
+        // RecordExclusive("ImGui") guarantees the two passes never race on ImguiExtension's state under parallel recording.
+        const nri::RGPass uploadPass = state->renderGraph.AddPass("ImGuiUpload", nri::RGPassFlags::None,
+            [](nri::RGBuilder& b)
+            {
+                b.RecordExclusive("ImGui");
+            },
             [mainDrawData](nri::RGPassContext& ctx)
             {
                 ImGui_ImplNoxRHI_CopyData(ctx.Cmd(), mainDrawData);
@@ -583,8 +585,10 @@ SDL_AppResult SDL_AppIterate(void* appstate)
         state->renderGraph.AddPass("ImGuiOverlay", nri::RGPassFlags::Raster,
             [&](nri::RGBuilder& b)
             {
+                b.DependsOn(uploadPass);
+                b.RecordExclusive("ImGui");
                 b.SwapchainTarget(state->swapchain, imageIndex, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_STORE,
-                                  { state->clearColor[0], state->clearColor[1], state->clearColor[2], 1.0f });
+                                  { srgbToLinear(state->clearColor[0]), srgbToLinear(state->clearColor[1]), srgbToLinear(state->clearColor[2]), 1.0f });
                 b.SetRenderArea(extent, nri::RGViewport::None);
             },
             [mainDrawData](nri::RGPassContext& ctx)
@@ -640,23 +644,21 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
         state->resourceHeap.reset();
         state->swapchain.reset();
         state->device.reset();
-#ifdef __APPLE__
-        if (state->metalView)
-        {
-            SDL_Metal_DestroyView(state->metalView);
-            state->metalView = nullptr;
-        }
-#endif
-        if (state->window)
-            SDL_DestroyWindow(state->window);
+        state->window.Destroy();
 
-        const bool hadFailure = state->failed || result == SDL_APP_FAILURE || g_validationErrors > 0;
+        const int errors = g_validationErrors.load(std::memory_order_relaxed);
+        const bool hadFailure = state->failed || result == SDL_APP_FAILURE || errors > 0;
         delete state;
         if (hadFailure)
         {
-            std::fprintf(stderr, "[ImGuiDemo] Failed with %d validation/NRI errors\n", g_validationErrors);
+            std::fprintf(stderr, "[ImGuiDemo] Failed with %d validation/NRI errors\n", errors);
             return;
         }
+    }
+    else if (result == SDL_APP_FAILURE)
+    {
+        std::fprintf(stderr, "[ImGuiDemo] Failed during initialization.\n");
+        return;
     }
     std::printf("[ImGuiDemo] Clean exit.\n");
 }

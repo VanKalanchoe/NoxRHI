@@ -118,7 +118,7 @@ void tsCull(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex, unifor
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (threadIndex == 0)
+    if (threadIndex == 0 && gVisibleCount > 0)
         AtomicAdd(pc.stats, 0, gVisibleCount);
     DispatchMesh(gVisibleCount, 1, 1, gPayload);
 }
@@ -133,7 +133,8 @@ struct MeshVertex
 float3 HashColor(uint x)
 {
     x = (x ^ 61u) ^ (x >> 16); x *= 9u; x ^= x >> 4; x *= 0x27d4eb2du; x ^= x >> 15;
-    return float3(float(x & 255u), float((x >> 8) & 255u), float((x >> 16) & 255u)) / 255.0 * 0.7 + 0.3;
+    const float3 srgb = float3(float(x & 255u), float((x >> 8) & 255u), float((x >> 16) & 255u)) / 255.0 * 0.7 + 0.3;
+    return srgb * srgb; // linear for sRGB swapchain
 }
 
 [shader("mesh")]

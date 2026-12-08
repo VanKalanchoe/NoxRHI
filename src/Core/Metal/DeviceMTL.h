@@ -106,6 +106,7 @@ namespace NRI
         std::mutex m_residencyMutex;
         bool m_residencyDirty = false;
 
+        std::mutex m_queueMutex;
         NS::SharedPtr<MTL::SharedEvent> m_retirementEvent;
         std::atomic<uint64_t> m_submittedValue{ 0 };
         NS::SharedPtr<MTL::SharedEvent> m_bridgeEvent;

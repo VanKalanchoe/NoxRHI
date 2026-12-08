@@ -19,6 +19,7 @@
 #include <NRI/Extensions/NRIDenoiser.h>
 #include <NRI/Extensions/NRIWrapperVK.h>
 #include <NRI/Extensions/NRIWrapperD3D12.h>
+#include <NRI/Extensions/NRIWrapperMTL.h>
 
 namespace nri
 {
@@ -351,6 +352,8 @@ namespace nri
         return GpuProfiler(gp);
     }
 
+    using DeviceNativeMTL = NriDeviceNativeMTL;
+
     inline DeviceNativeVK getDeviceNativeVK(const Device& device)
     {
         DeviceNativeVK out{};
@@ -363,6 +366,42 @@ namespace nri
         DeviceNativeD3D12 out{};
         checkResult(nriGetDeviceNativeD3D12(device.handle(), &out), "nriGetDeviceNativeD3D12");
         return out;
+    }
+
+    inline DeviceNativeMTL getDeviceNativeMTL(const Device& device)
+    {
+        DeviceNativeMTL out{};
+        checkResult(nriGetDeviceNativeMTL(device.handle(), &out), "nriGetDeviceNativeMTL");
+        return out;
+    }
+
+    // Ray tracing helpers
+    inline AccelerationStructureBuildSizes getAccelerationStructureBuildSizes(const Device& device, const NriAccelerationStructureBuildDesc& desc)
+    {
+        return nriGetAccelerationStructureBuildSizes(device.handle(), &desc);
+    }
+
+    inline AccelerationStructure createAccelerationStructure(const Device& device, const NriAccelerationStructureDesc& desc)
+    {
+        NriAccelerationStructure handle = nullptr;
+        checkResult(nriCreateAccelerationStructure(device.handle(), &desc, &handle), "nriCreateAccelerationStructure");
+        return AccelerationStructure(handle);
+    }
+
+    inline void buildAccelerationStructure(const CommandBuffer& cmd, const NriAccelerationStructureBuildDesc& desc,
+                                           uint64_t scratchAddress, const AccelerationStructure& dst)
+    {
+        nriCmdBuildAccelerationStructure(cmd.handle(), &desc, scratchAddress, dst.handle());
+    }
+
+    inline void accelerationStructureBarrier(const CommandBuffer& cmd, AccelerationStructureBarrierType type = NRI_AS_BARRIER_BUILD_TO_SHADER_READ)
+    {
+        nriCmdAccelerationStructureBarrier(cmd.handle(), type);
+    }
+
+    inline void traceRays(const CommandBuffer& cmd, const ShaderTableState& table, uint32_t width, uint32_t height, uint32_t depth = 1)
+    {
+        nriCmdTraceRays(cmd.handle(), &table.rayGen, &table.miss, &table.hitGroups, &table.callable, width, height, depth);
     }
 
     // Mesh shader helpers

@@ -27,6 +27,14 @@ namespace nri
         bool IsValid() const { return Index != RGInvalidIndex; }
     };
 
+    // Typed handle to a pass added in the current frame (for explicit pass-to-pass ordering via RGBuilder::DependsOn).
+    struct RGPass
+    {
+        uint32_t Index = RGInvalidIndex;
+        uint32_t Frame = 0;
+        bool IsValid() const { return Index != RGInvalidIndex; }
+    };
+
     enum class RGResourceKind : uint8_t
     {
         Imported,

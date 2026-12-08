@@ -15,9 +15,6 @@
 #define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
-#ifdef __APPLE__
-#include <SDL3/SDL_metal.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -27,6 +24,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <atomic>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -37,10 +35,11 @@
 #include <NRIRenderGraph/RenderGraph.h>
 
 #include "ExampleMath.h"
+#include "ExampleWindow.h"
 
 namespace nox
 {
-    inline int g_Errors = 0;
+    inline std::atomic<int> g_Errors{ 0 };
     inline bool g_Verbose = false; // (--verbose: NoxRHI's information lines too, e.g. the swapchain's present mode)
 
     inline void NRI_CALL OnNriLog(NriLogLevel level, const char* message, void*)
@@ -212,7 +211,8 @@ namespace nox
             nri::Buffer buffer = device.createBuffer({ .size = size, .usage = usage });
             if (data)
             {
-                const bool cpuVisible = usage == NRI_BUFFER_USAGE_UNIFORM || usage == NRI_BUFFER_USAGE_STAGING || usage == NRI_BUFFER_USAGE_ACCELERATION_STRUCTURE_INSTANCE;
+                const bool cpuVisible = usage == NRI_BUFFER_USAGE_UNIFORM || usage == NRI_BUFFER_USAGE_STAGING ||
+                                        usage == NRI_BUFFER_USAGE_ACCELERATION_STRUCTURE_INSTANCE || usage == NRI_BUFFER_USAGE_SHADER_BINDING_TABLE;
                 if (cpuVisible)
                 {
                     std::memcpy(buffer.map(0, size), data, size);
@@ -223,10 +223,15 @@ namespace nox
                     nri::Buffer staging = device.createBuffer({ .size = size, .usage = NRI_BUFFER_USAGE_STAGING });
                     std::memcpy(staging.map(0, size), data, size);
                     staging.unmap();
+                    const bool isIndirect = (usage == NRI_BUFFER_USAGE_INDIRECT || usage == NRI_BUFFER_USAGE_INDIRECT_STATIC);
+                    uint32_t dstAccess = isIndirect ? NRI_ACCESS_INDIRECT_READ : NRI_ACCESS_SHADER_READ;
+                    uint32_t dstStages = isIndirect ? NRI_STAGE_INDIRECT : (NRI_STAGE_COMPUTE | NRI_STAGE_FRAGMENT | NRI_STAGE_VERTEX);
+                    if (!isIndirect && device.getFeatures().meshShaders)
+                        dstStages |= NRI_STAGE_TASK | NRI_STAGE_MESH;
                     Submit([&](nri::CommandBuffer& cmd) {
                         cmd.copyBuffer(staging, buffer, nri::BufferCopyRegion{ 0, 0, size });
                         const nri::BufferBarrierDesc barrier{ buffer.handle(), { NRI_ACCESS_TRANSFER_WRITE, NRI_STAGE_TRANSFER },
-                                                              { NRI_ACCESS_SHADER_READ, NRI_STAGE_COMPUTE | NRI_STAGE_FRAGMENT | NRI_STAGE_VERTEX | NRI_STAGE_TASK | NRI_STAGE_MESH } };
+                                                              { dstAccess, dstStages } };
                         cmd.resourceBarriers({}, { &barrier, 1 });
                     });
                 }
@@ -249,6 +254,17 @@ namespace nox
             return refs;
         }
 
+        // Unregisters descriptor slots previously acquired by Refs() on D3D12/Metal (safe no-op on Vulkan).
+        void FreeRefs(const BufferRefs& refs, bool hadWrite)
+        {
+            if (IsD3D12() || IsMetal())
+            {
+                resources.unregisterBuffer(uint32_t(refs.read));
+                if (hadWrite)
+                    resources.unregisterBuffer(uint32_t(refs.write));
+            }
+        }
+
         // The TLAS reference for nox_gpu.slang's LoadTlas: its address on Vulkan, a descriptor slot on D3D12 and Metal 4.
         uint64_t TlasRef(const nri::AccelerationStructure& tlas)
         {
@@ -257,19 +273,84 @@ namespace nox
 
         // --- textures ------------------------------------------------------------------------------------------------------------
 
-        // A sampled RGBA8 (sRGB) texture from pixels; returns the slot a shader passes to Tex2D (image heap offset included).
+        // A sampled RGBA8 (sRGB) texture with a full box-filtered mip chain (downsampled in linear light); returns the slot a shader passes to Tex2D.
         uint32_t CreateTexture(uint32_t width, uint32_t height, const uint32_t* rgba, std::vector<nri::Texture>& keep)
         {
-            nri::Texture texture = device.createTexture({ .width = width, .height = height, .usage = NRI_TEXTURE_USAGE_SHADER_RESOURCE, .format = NRI_FORMAT_SRGBA8 });
-            const uint64_t rowPitch = (uint64_t(width) * 4 + 255) & ~255ull; // (256-byte rows: what D3D12 needs, honoured by Vulkan too)
-            nri::Buffer staging = device.createBuffer({ .size = rowPitch * height, .usage = NRI_BUFFER_USAGE_STAGING });
-            auto* mapped = static_cast<uint8_t*>(staging.map(0, rowPitch * height));
-            for (uint32_t y = 0; y < height; ++y)
-                std::memcpy(mapped + y * rowPitch, rgba + y * width, width * 4);
+            uint32_t mipLevels = 1;
+            for (uint32_t d = std::max(width, height); d > 1; d >>= 1)
+                ++mipLevels;
+
+            auto srgbToLin = [](uint8_t c) -> float {
+                const float s = c / 255.0f;
+                return s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f);
+            };
+            auto linToSrgb = [](float l) -> uint8_t {
+                const float c = std::clamp(l, 0.0f, 1.0f);
+                const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+                return static_cast<uint8_t>(std::clamp(std::lround(s * 255.0f), 0l, 255l));
+            };
+
+            std::vector<std::vector<uint32_t>> mips(mipLevels);
+            mips[0].assign(rgba, rgba + static_cast<size_t>(width) * height);
+            uint32_t curW = width, curH = height;
+            for (uint32_t m = 1; m < mipLevels; ++m)
+            {
+                const uint32_t nextW = std::max(1u, curW >> 1);
+                const uint32_t nextH = std::max(1u, curH >> 1);
+                mips[m].resize(static_cast<size_t>(nextW) * nextH);
+                for (uint32_t y = 0; y < nextH; ++y)
+                    for (uint32_t x = 0; x < nextW; ++x)
+                    {
+                        float r = 0, g = 0, b = 0, a = 0;
+                        for (uint32_t dy = 0; dy < 2; ++dy)
+                            for (uint32_t dx = 0; dx < 2; ++dx)
+                            {
+                                const uint32_t sx = std::min(curW - 1, x * 2 + dx);
+                                const uint32_t sy = std::min(curH - 1, y * 2 + dy);
+                                const uint32_t p = mips[m - 1][static_cast<size_t>(sy) * curW + sx];
+                                r += srgbToLin(uint8_t(p & 0xFF));
+                                g += srgbToLin(uint8_t((p >> 8) & 0xFF));
+                                b += srgbToLin(uint8_t((p >> 16) & 0xFF));
+                                a += float((p >> 24) & 0xFF) / 255.0f;
+                            }
+                        const uint32_t out = uint32_t(linToSrgb(r * 0.25f)) |
+                                             (uint32_t(linToSrgb(g * 0.25f)) << 8) |
+                                             (uint32_t(linToSrgb(b * 0.25f)) << 16) |
+                                             (uint32_t(std::clamp(std::lround(a * 0.25f * 255.0f), 0l, 255l)) << 24);
+                        mips[m][static_cast<size_t>(y) * nextW + x] = out;
+                    }
+                curW = nextW;
+                curH = nextH;
+            }
+
+            std::vector<size_t> mipOffsets(mipLevels);
+            size_t totalBytes = 0;
+            curW = width;
+            curH = height;
+            for (uint32_t m = 0; m < mipLevels; ++m)
+            {
+                totalBytes = (totalBytes + 511u) & ~size_t(511u);
+                mipOffsets[m] = totalBytes;
+                totalBytes += static_cast<size_t>(curW) * curH * 4u;
+                curW = std::max(1u, curW >> 1);
+                curH = std::max(1u, curH >> 1);
+            }
+
+            nri::Texture texture = device.createTexture({ .width = width, .height = height, .mipLevels = mipLevels, .usage = NRI_TEXTURE_USAGE_SHADER_RESOURCE, .format = NRI_FORMAT_SRGBA8 });
+            nri::Buffer staging = device.createBuffer({ .size = totalBytes, .usage = NRI_BUFFER_USAGE_STAGING });
+            auto* mapped = static_cast<uint8_t*>(staging.map(0, totalBytes));
+            curW = width;
+            curH = height;
+            for (uint32_t m = 0; m < mipLevels; ++m)
+            {
+                std::memcpy(mapped + mipOffsets[m], mips[m].data(), static_cast<size_t>(curW) * curH * 4u);
+                curW = std::max(1u, curW >> 1);
+                curH = std::max(1u, curH >> 1);
+            }
             staging.unmap();
+
             Submit([&](nri::CommandBuffer& cmd) {
-                const NriTextureRegionUpload region{ .stagingOffset = 0, .x = 0, .y = 0, .width = width, .height = height, .rowPitch = static_cast<uint32_t>(rowPitch) };
-                nriTextureRecordRegionUploads(texture.handle(), cmd.handle(), staging.handle(), &region, 1);
+                texture.recordUpload(cmd.handle(), staging.handle(), 0, mipOffsets);
                 const nri::TextureBarrierDesc barrier{ texture.handle(), { NRI_ACCESS_TRANSFER_WRITE, NRI_STAGE_TRANSFER }, { NRI_ACCESS_SHADER_READ, NRI_STAGE_FRAGMENT | NRI_STAGE_COMPUTE } };
                 cmd.resourceBarriers({ &barrier, 1 }, {});
             });
@@ -305,6 +386,8 @@ namespace nox
             if ((!m_ProbesOn && !check) || frame.extent.width < 64 || frame.extent.height < 64)
                 return;
             ProbeSlot& probe = m_Probes[name];
+            if (probe.passName.empty())
+                probe.passName = std::string("Probe ") + name;
             probe.check = std::move(check);
             const uint64_t bytes = 64ull * 64 * bytesPerPixel;
             if (probe.pending[frame.frameSlot])
@@ -313,9 +396,9 @@ namespace nox
                 probe.readback[frame.frameSlot] = device.createBuffer({ .size = bytes, .usage = NRI_BUFFER_USAGE_READBACK });
             probe.bytesPerPixel = bytesPerPixel;
             probe.pending[frame.frameSlot] = true;
-            const nri::RGBuffer target = graph.ImportBuffer((std::string("Probe ") + name).c_str(), probe.readback[frame.frameSlot]);
+            const nri::RGBuffer target = graph.ImportBuffer(probe.passName.c_str(), probe.readback[frame.frameSlot]);
             const uint32_t x = frame.extent.width / 2 - 32, y = frame.extent.height / 2 - 32;
-            graph.AddPass((std::string("Probe ") + name).c_str(), nri::RGPassFlags::None,
+            graph.AddPass(probe.passName.c_str(), nri::RGPassFlags::None,
                 [&](nri::RGBuilder& b) {
                     b.Read(texture, nri::RGTextureAccess::CopySource);
                     b.Write(target, nri::RGBufferAccess::CopyDestination);
@@ -333,6 +416,9 @@ namespace nox
             if (!m_WatchOn || frame.extent.width < 64 || frame.extent.height < 64)
                 return;
             WatchSlot& watch = m_Watches[name];
+            if (watch.passName.empty())
+                watch.passName = std::string("Watch ") + name;
+            watch.bytesPerPixel = bytesPerPixel;
             const uint64_t bytes = 64ull * 64 * bytesPerPixel;
             if (watch.pending[frame.frameSlot])
                 CheckWatch(name, watch, frame.frameSlot, bytes);
@@ -340,9 +426,9 @@ namespace nox
                 watch.readback[frame.frameSlot] = device.createBuffer({ .size = bytes, .usage = NRI_BUFFER_USAGE_READBACK });
             watch.pending[frame.frameSlot] = true;
             watch.frameNumber[frame.frameSlot] = frame.frameNumber;
-            const nri::RGBuffer target = graph.ImportBuffer((std::string("Watch ") + name).c_str(), watch.readback[frame.frameSlot]);
+            const nri::RGBuffer target = graph.ImportBuffer(watch.passName.c_str(), watch.readback[frame.frameSlot]);
             const uint32_t x = frame.extent.width / 2 - 32, y = frame.extent.height / 2 - 32;
-            graph.AddPass((std::string("Watch ") + name).c_str(), nri::RGPassFlags::None,
+            graph.AddPass(watch.passName.c_str(), nri::RGPassFlags::None,
                 [&](nri::RGBuilder& b) {
                     b.Read(texture, nri::RGTextureAccess::CopySource);
                     b.Write(target, nri::RGBufferAccess::CopyDestination);
@@ -394,34 +480,16 @@ namespace nox
                 std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
                 return false;
             }
-            SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-#ifdef __APPLE__
-            if (IsMetal())
-                winFlags |= SDL_WINDOW_METAL;
-#endif
-            m_Window = SDL_CreateWindow(Title(0.0f).c_str(), m_Width, m_Height, winFlags);
-            if (!m_Window)
-            {
-                std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+            if (!m_Window.Create(Title(0.0f).c_str(), m_Width, m_Height, api))
                 return false;
-            }
-            SDL_GetWindowSizeInPixels(m_Window, &m_Width, &m_Height);
+            m_Width = m_Window.PixelWidth();
+            m_Height = m_Window.PixelHeight();
 
             try
             {
                 nri::DeviceDesc desc{};
                 desc.api = api;
-#ifdef _WIN32
-                desc.window.type = NRI_WINDOW_SYSTEM_WIN32;
-                desc.window.hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(m_Window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
-#elif defined(__APPLE__)
-                if (IsMetal())
-                {
-                    m_MetalView = SDL_Metal_CreateView(m_Window);
-                    desc.window.type = NRI_WINDOW_SYSTEM_METAL;
-                    desc.window.hwnd = m_MetalView ? SDL_Metal_GetLayer(m_MetalView) : nullptr;
-                }
-#endif
+                desc.window = m_Window.NativeHandle();
 #ifndef NDEBUG
                 desc.enableValidation = true;
 #endif
@@ -465,7 +533,8 @@ namespace nox
                 });
 
                 std::printf("[%s] %s, present: %s\n", example.Name(), ApiName(),
-                            vsync ? (IsD3D12() ? "vsync (Present(1, 0))" : "vsync (FIFO)")
+                            IsMetal() ? (vsync ? "vsync (displaySyncEnabled=true)" : "uncapped (displaySyncEnabled=false)")
+                            : vsync ? (IsD3D12() ? "vsync (Present(1, 0))" : "vsync (FIFO)")
                             : tearing ? (IsD3D12() ? "uncapped, tearing (Present(0, ALLOW_TEARING))" : "uncapped, tearing (IMMEDIATE, else FIFO)")
                                       : (IsD3D12() ? "uncapped, no tearing (Present(0, 0))" : "uncapped, no tearing (MAILBOX, else FIFO)"));
                 example.Init(*this);
@@ -475,7 +544,8 @@ namespace nox
                 std::fprintf(stderr, "[%s] start-up failed on %s: %s\n", example.Name(), ApiName(), e.what());
                 return false;
             }
-            m_Start = m_LastFrame = std::chrono::steady_clock::now();
+            m_Start = m_LastFrame = m_TitleTime = std::chrono::steady_clock::now();
+            m_ElapsedTime = 0.0f;
             return true;
         }
 
@@ -491,7 +561,7 @@ namespace nox
             }
             if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_RESTORED)
             {
-                SDL_GetWindowSizeInPixels(m_Window, &m_Width, &m_Height);
+                m_Window.GetPixelSize(m_Width, m_Height);
                 m_NeedsResize = true;
             }
             return SDL_APP_CONTINUE;
@@ -503,21 +573,29 @@ namespace nox
                 return g_Errors ? SDL_APP_FAILURE : SDL_APP_SUCCESS;
             try
             {
-                if ((SDL_GetWindowFlags(m_Window) & SDL_WINDOW_MINIMIZED) || m_Width <= 0 || m_Height <= 0)
+                if (m_Window.IsMinimized() || m_Width <= 0 || m_Height <= 0)
                 {
                     SDL_Delay(16);
+                    m_LastFrame = std::chrono::steady_clock::now();
                     return SDL_APP_CONTINUE;
                 }
                 if (m_NeedsResize)
                 {
+                    m_Window.GetPixelSize(m_Width, m_Height);
+                    if (m_Width <= 0 || m_Height <= 0)
+                    {
+                        SDL_Delay(16);
+                        m_LastFrame = std::chrono::steady_clock::now();
+                        return SDL_APP_CONTINUE;
+                    }
                     device.waitIdle();
                     graph.ReleaseResources();
                     swapchain.reset();
                     swapchain = nri::createSwapchain(device, { .width = uint32_t(m_Width), .height = uint32_t(m_Height), .vsync = vsync, .allowTearing = tearing });
                     m_NeedsResize = false;
+                    m_LastFrame = std::chrono::steady_clock::now();
                 }
 
-                device.beginFrame(uint32_t(m_FrameNumber));
                 FrameInfo frame;
                 frame.frameNumber = m_FrameNumber;
                 frame.frameSlot = uint32_t(m_FrameNumber % kFramesInFlight);
@@ -535,9 +613,11 @@ namespace nox
                     m_NeedsResize = true;
                     return SDL_APP_CONTINUE;
                 }
+                device.beginFrame(uint32_t(m_FrameNumber));
                 const auto now = std::chrono::steady_clock::now();
-                frame.time = std::chrono::duration<float>(now - m_Start).count();
-                frame.deltaTime = std::min(std::chrono::duration<float>(now - m_LastFrame).count(), 0.1f);
+                frame.deltaTime = (m_FrameNumber == 0) ? 0.0f : std::min(std::chrono::duration<float>(now - m_LastFrame).count(), 0.1f);
+                m_ElapsedTime += frame.deltaTime;
+                frame.time = m_ElapsedTime;
                 m_LastFrame = now;
 
                 graph.Reset({ m_FrameNumber, frame.extent, frame.extent });
@@ -547,8 +627,8 @@ namespace nox
                 if (m_ChecksOn)
                     AddShaderChecksPass(graph, frame.frameSlot);
                 graph.Compile();
-                const auto recordEnd = std::chrono::steady_clock::now();
                 const auto submissions = graph.Execute(frame.frameSlot);
+                const auto recordEnd = std::chrono::steady_clock::now();
                 for (size_t s = 0; s < submissions.size(); ++s)
                 {
                     const auto& sub = submissions[s];
@@ -567,7 +647,7 @@ namespace nox
                 const float sinceTitle = std::chrono::duration<float>(now - m_TitleTime).count();
                 if (sinceTitle >= 1.0f)
                 {
-                    SDL_SetWindowTitle(m_Window, Title(float(m_FramesThisSecond) / sinceTitle).c_str());
+                    m_Window.SetTitle(Title(float(m_FramesThisSecond) / sinceTitle).c_str());
                     if (!m_Status.empty() && m_Status != m_PrintedStatus)
                     {
                         std::printf("[%s] %s: %s\n", m_Example->Name(), ApiName(), m_Status.c_str());
@@ -610,6 +690,14 @@ namespace nox
                 for (uint32_t slot = 0; m_ChecksOn && slot < kFramesInFlight; ++slot)
                     if (m_ChecksPending[slot])
                         ReadShaderChecks(slot); // (the last frames' reports)
+                for (auto& [name, probe] : m_Probes)
+                    for (uint32_t slot = 0; slot < kFramesInFlight; ++slot)
+                        if (probe.pending[slot])
+                            PrintProbe(name.c_str(), probe, slot);
+                for (auto& [name, watch] : m_Watches)
+                    for (uint32_t slot = 0; slot < kFramesInFlight; ++slot)
+                        if (watch.pending[slot])
+                            CheckWatch(name.c_str(), watch, slot, 64ull * 64 * watch.bytesPerPixel);
                 m_ChecksTexture.reset();
                 for (nri::Buffer& readback : m_ChecksReadback)
                     readback.reset();
@@ -617,18 +705,17 @@ namespace nox
                 m_Watches.clear();
                 m_Example->Shutdown(*this);
                 graph.ReleaseResources();
+                compiler.reset();
+                samplers.reset();
+                resources.reset();
                 swapchain.reset();
+                device.reset();
             }
-#ifdef __APPLE__
-            if (m_MetalView)
-            {
-                SDL_Metal_DestroyView(m_MetalView);
-                m_MetalView = nullptr;
-            }
-#endif
-            const bool failed = result == SDL_APP_FAILURE || g_Errors > 0;
+            m_Window.Destroy();
+            const int errs = g_Errors.load();
+            const bool failed = result == SDL_APP_FAILURE || errs > 0;
             if (m_Example)
-                std::printf("[%s] %s: %llu frames, %d error(s)%s\n", m_Example->Name(), ApiName(), static_cast<unsigned long long>(m_FrameNumber), g_Errors,
+                std::printf("[%s] %s: %llu frames, %d error(s)%s\n", m_Example->Name(), ApiName(), static_cast<unsigned long long>(m_FrameNumber), errs,
                             failed ? "" : " -- clean exit");
         }
 
@@ -663,8 +750,7 @@ namespace nox
             resources.reset();
             swapchain.reset();
             device.reset();
-            if (m_Window)
-                SDL_DestroyWindow(m_Window);
+            m_Window.Destroy();
         }
 
         // --- shader checks (--shader-checks) ---------------------------------------------------------------------------------------
@@ -693,7 +779,7 @@ namespace nox
             Submit([&](nri::CommandBuffer& cmd) {
                 cmd.bindPipeline(NRI_PIPELINE_BIND_POINT_COMPUTE, selfTest);
                 cmd.dispatch(1, 1, 1);
-                const nri::TextureBarrierDesc toCopy{ m_ChecksTexture.handle(), { NRI_ACCESS_SHADER_READ | NRI_ACCESS_SHADER_WRITE, kAllShaderStages },
+                const nri::TextureBarrierDesc toCopy{ m_ChecksTexture.handle(), { NRI_ACCESS_SHADER_READ | NRI_ACCESS_SHADER_WRITE, ActiveShaderStages() },
                                                       { NRI_ACCESS_TRANSFER_READ, NRI_STAGE_TRANSFER } };
                 cmd.resourceBarriers({ &toCopy, 1 }, {});
                 nriTextureCopyToBuffer(m_ChecksTexture.handle(), cmd.handle(), m_ChecksReadback[0].handle(), 0, 0, kChecksWidth, 1);
@@ -723,7 +809,7 @@ namespace nox
                 const NriTextureRegionUpload region{ .stagingOffset = 0, .x = 0, .y = 0, .width = kChecksWidth, .height = 1, .rowPitch = rowBytes };
                 nriTextureRecordRegionUploads(m_ChecksTexture.handle(), cmd.handle(), staging.handle(), &region, 1);
                 const nri::TextureBarrierDesc barrier{ m_ChecksTexture.handle(), { NRI_ACCESS_TRANSFER_WRITE, NRI_STAGE_TRANSFER },
-                                                       { NRI_ACCESS_SHADER_READ | NRI_ACCESS_SHADER_WRITE, kAllShaderStages } };
+                                                       { NRI_ACCESS_SHADER_READ | NRI_ACCESS_SHADER_WRITE, ActiveShaderStages() } };
                 cmd.resourceBarriers({ &barrier, 1 }, {});
             });
         }
@@ -733,16 +819,21 @@ namespace nox
         void AddShaderChecksPass(nri::RenderGraph& graph, uint32_t frameSlot)
         {
             const nri::RGBuffer target = graph.ImportBuffer("Shader checks readback", m_ChecksReadback[frameSlot]);
-            graph.AddPass("Shader checks", nri::RGPassFlags::None,
-                [&](nri::RGBuilder& b) { b.Write(target, nri::RGBufferAccess::CopyDestination); },
+            const nri::RGTexture checks = graph.ImportTexture("Shader checks texture", m_ChecksTexture);
+            graph.AddPass("Shader checks", nri::RGPassFlags::NeverCull,
+                [&](nri::RGBuilder& b) {
+                    b.Read(checks, nri::RGTextureAccess::CopySource);
+                    b.Write(target, nri::RGBufferAccess::CopyDestination);
+                },
                 [this, target](nri::RGPassContext& ctx) {
                     nri::CommandBuffer& cmd = ctx.Cmd();
-                    const nri::TextureBarrierDesc toCopy{ m_ChecksTexture.handle(), { NRI_ACCESS_SHADER_READ | NRI_ACCESS_SHADER_WRITE, kAllShaderStages },
+                    const uint32_t stages = ActiveShaderStages();
+                    const nri::TextureBarrierDesc toCopy{ m_ChecksTexture.handle(), { NRI_ACCESS_SHADER_READ | NRI_ACCESS_SHADER_WRITE, stages },
                                                           { NRI_ACCESS_TRANSFER_READ, NRI_STAGE_TRANSFER } };
                     cmd.resourceBarriers({ &toCopy, 1 }, {});
                     nriTextureCopyToBuffer(m_ChecksTexture.handle(), cmd.handle(), ctx.Buffer(target), 0, 0, kChecksWidth, 1);
                     const nri::TextureBarrierDesc toShaders{ m_ChecksTexture.handle(), { NRI_ACCESS_TRANSFER_READ, NRI_STAGE_TRANSFER },
-                                                             { NRI_ACCESS_SHADER_READ | NRI_ACCESS_SHADER_WRITE, kAllShaderStages } };
+                                                             { NRI_ACCESS_SHADER_READ | NRI_ACCESS_SHADER_WRITE, stages } };
                     cmd.resourceBarriers({ &toShaders, 1 }, {});
                 });
             m_ChecksPending[frameSlot] = true;
@@ -769,7 +860,16 @@ namespace nox
             m_ChecksPrinted = failures;
         }
 
-        static constexpr uint32_t kAllShaderStages = NRI_STAGE_VERTEX | NRI_STAGE_TASK | NRI_STAGE_MESH | NRI_STAGE_FRAGMENT | NRI_STAGE_COMPUTE | NRI_STAGE_RAY_TRACING;
+        uint32_t ActiveShaderStages() const
+        {
+            uint32_t stages = NRI_STAGE_VERTEX | NRI_STAGE_FRAGMENT | NRI_STAGE_COMPUTE;
+            const auto feats = device.getFeatures();
+            if (feats.meshShaders)
+                stages |= NRI_STAGE_TASK | NRI_STAGE_MESH;
+            if (feats.rayTracingPipelines)
+                stages |= NRI_STAGE_RAY_TRACING;
+            return stages;
+        }
         bool m_ChecksOn = false;
         nri::Texture m_ChecksTexture;
         nri::Buffer m_ChecksReadback[kFramesInFlight];
@@ -778,6 +878,7 @@ namespace nox
 
         struct ProbeSlot
         {
+            std::string passName;
             nri::Buffer readback[kFramesInFlight];
             bool pending[kFramesInFlight]{};
             uint32_t bytesPerPixel = 4;
@@ -816,8 +917,14 @@ namespace nox
                         std::memcpy(&h, data + i * 8 + c * 2, 2);
                         v = HalfToFloat(h);
                     }
-                    else
+                    else if (probe.bytesPerPixel == 4)
+                    {
                         v = data[i * 4 + c] / 255.0f;
+                    }
+                    else
+                    {
+                        v = (c == 0) ? (data[i * probe.bytesPerPixel] / 255.0f) : 0.0f;
+                    }
                     sum[c] += v;
                     lo[c] = std::min(lo[c], v);
                     hi[c] = std::max(hi[c], v);
@@ -844,6 +951,8 @@ namespace nox
 
         struct WatchSlot
         {
+            std::string passName;
+            uint32_t bytesPerPixel = 4;
             nri::Buffer readback[kFramesInFlight];
             bool pending[kFramesInFlight]{};
             uint64_t frameNumber[kFramesInFlight]{};
@@ -856,7 +965,7 @@ namespace nox
         {
             watch.pending[slot] = false;
             const auto* data = static_cast<const uint8_t*>(watch.readback[slot].map(0, bytes));
-            uint64_t hash = 1469598103934665603ull; // (FNV-1a)
+            uint64_t hash = 14695981039346656037ull; // (FNV-1a 64-bit offset basis)
             for (uint64_t i = 0; i < bytes; ++i)
                 hash = (hash ^ data[i]) * 1099511628211ull;
             watch.readback[slot].unmap();
@@ -899,16 +1008,14 @@ namespace nox
 
         Example* m_Example = nullptr;
         std::string m_Status, m_PrintedStatus;
-        SDL_Window* m_Window = nullptr;
-#ifdef __APPLE__
-        SDL_MetalView m_MetalView = nullptr;
-#endif
+        Window m_Window;
         std::filesystem::path m_BaseDir = ".";
         int m_Width = 1280, m_Height = 720;
         int m_MaxFrames = -1;
         bool m_NeedsResize = false;
         uint64_t m_FrameNumber = 0;
         uint32_t m_FramesThisSecond = 0;
+        float m_ElapsedTime = 0.0f;
         std::chrono::steady_clock::time_point m_Start, m_LastFrame, m_TitleTime;
     };
 

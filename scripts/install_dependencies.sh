@@ -140,8 +140,8 @@ else
     mkdir -p "${VCPKG_CACHE_DIR}"
     export VCPKG_BINARY_SOURCES="clear;files,${VCPKG_CACHE_DIR},readwrite"
 
-    echo "      Ensuring SDL3 and stb (${VCPKG_TRIPLET}) are installed via vcpkg..."
-    "${VCPKG_ROOT}/vcpkg" install sdl3 stb --triplet="${VCPKG_TRIPLET}"
+    echo "      Ensuring SDL3, GLFW3, and stb (${VCPKG_TRIPLET}) are installed via vcpkg..."
+    "${VCPKG_ROOT}/vcpkg" install sdl3 glfw3 stb --triplet="${VCPKG_TRIPLET}"
 fi
 
 echo

@@ -647,8 +647,12 @@ namespace NRI
     {
         if (!m_commandQueue || !m_retirementEvent)
             return;
-        const uint64_t target = m_submittedValue.fetch_add(1, std::memory_order_relaxed) + 1;
-        m_commandQueue->signalEvent(m_retirementEvent.get(), target);
+        uint64_t target = 0;
+        {
+            std::lock_guard lock(m_queueMutex);
+            target = m_submittedValue.fetch_add(1, std::memory_order_relaxed) + 1;
+            m_commandQueue->signalEvent(m_retirementEvent.get(), target);
+        }
         m_retirementEvent->waitUntilSignaledValue(target, UINT64_MAX);
     }
 
@@ -751,83 +755,96 @@ namespace NRI
     void DeviceMTL::submitAndWait(CommandBuffer& cmdBuffer, uint32_t slotIndex)
     {
         ScopedAutoreleasePool pool;
-        commitResidencySetIfNeeded();
-        auto& cmdMtl = static_cast<CommandBufferMTL&>(cmdBuffer);
-        cmdMtl.submitToQueue(slotIndex);
-        const uint64_t target = m_submittedValue.fetch_add(1, std::memory_order_relaxed) + 1;
-        m_commandQueue->signalEvent(m_retirementEvent.get(), target);
+        uint64_t target = 0;
+        {
+            std::lock_guard lock(m_queueMutex);
+            commitResidencySetIfNeeded();
+            auto& cmdMtl = static_cast<CommandBufferMTL&>(cmdBuffer);
+            cmdMtl.submitToQueue(slotIndex);
+            target = m_submittedValue.fetch_add(1, std::memory_order_relaxed) + 1;
+            m_commandQueue->signalEvent(m_retirementEvent.get(), target);
+        }
         m_retirementEvent->waitUntilSignaledValue(target, UINT64_MAX);
+        collectDeferredDeletions();
     }
 
     void DeviceMTL::submitCommandBuffers(std::span<CommandBuffer* const> cmdBuffers, Swapchain& swapchain, uint32_t frameIndex,
                                          uint32_t imageIndex, std::span<const TimelinePoint> timelineWaits)
     {
         ScopedAutoreleasePool pool;
-        commitResidencySetIfNeeded();
-
-        auto& scMtl = static_cast<SwapchainMTL&>(swapchain);
-        CA::MetalDrawable* drawable = scMtl.getDrawable(imageIndex);
-
-        for (const TimelinePoint& w : timelineWaits)
         {
-            if (w.semaphore)
+            std::lock_guard lock(m_queueMutex);
+            commitResidencySetIfNeeded();
+
+            auto& scMtl = static_cast<SwapchainMTL&>(swapchain);
+            CA::MetalDrawable* drawable = scMtl.getDrawable(imageIndex);
+
+            for (const TimelinePoint& w : timelineWaits)
             {
-                auto* sem = static_cast<TimelineSemaphoreMTL*>(w.semaphore);
-                m_commandQueue->wait(sem->getNativeEvent(), w.value);
+                if (w.semaphore)
+                {
+                    auto* sem = static_cast<TimelineSemaphoreMTL*>(w.semaphore);
+                    m_commandQueue->wait(sem->getNativeEvent(), w.value);
+                }
             }
+
+            if (drawable)
+                m_commandQueue->wait(drawable);
+
+            for (CommandBuffer* cb : cmdBuffers)
+            {
+                if (cb)
+                    static_cast<CommandBufferMTL*>(cb)->submitToQueue(frameIndex);
+            }
+
+            if (drawable)
+                m_commandQueue->signalDrawable(drawable);
+
+            scMtl.signalSlotCompletion(frameIndex);
+            const uint64_t target = m_submittedValue.fetch_add(1, std::memory_order_relaxed) + 1;
+            m_commandQueue->signalEvent(m_retirementEvent.get(), target);
         }
-
-        if (drawable)
-            m_commandQueue->wait(drawable);
-
-        for (CommandBuffer* cb : cmdBuffers)
-        {
-            if (cb)
-                static_cast<CommandBufferMTL*>(cb)->submitToQueue(frameIndex);
-        }
-
-        if (drawable)
-            m_commandQueue->signalDrawable(drawable);
-
-        scMtl.signalSlotCompletion(frameIndex);
-        const uint64_t target = m_submittedValue.fetch_add(1, std::memory_order_relaxed) + 1;
-        m_commandQueue->signalEvent(m_retirementEvent.get(), target);
+        stampPendingDeletions();
     }
 
     void DeviceMTL::submit(QueueType /*queue*/, std::span<CommandBuffer* const> cmdBuffers, std::span<const TimelinePoint> waits,
                            std::span<const TimelinePoint> signals)
     {
         ScopedAutoreleasePool pool;
-        commitResidencySetIfNeeded();
-
-        for (const TimelinePoint& w : waits)
         {
-            if (w.semaphore)
-            {
-                auto* sem = static_cast<TimelineSemaphoreMTL*>(w.semaphore);
-                m_commandQueue->wait(sem->getNativeEvent(), w.value);
-            }
-        }
+            std::lock_guard lock(m_queueMutex);
+            commitResidencySetIfNeeded();
 
-        for (CommandBuffer* cb : cmdBuffers)
-        {
-            if (cb)
+            for (const TimelinePoint& w : waits)
             {
-                auto* cmdMtl = static_cast<CommandBufferMTL*>(cb);
-                cmdMtl->submitToQueue(cmdMtl->getActiveSlot());
+                if (w.semaphore)
+                {
+                    auto* sem = static_cast<TimelineSemaphoreMTL*>(w.semaphore);
+                    m_commandQueue->wait(sem->getNativeEvent(), w.value);
+                }
             }
-        }
 
-        for (const TimelinePoint& s : signals)
-        {
-            if (s.semaphore)
+            for (CommandBuffer* cb : cmdBuffers)
             {
-                auto* sem = static_cast<TimelineSemaphoreMTL*>(s.semaphore);
-                m_commandQueue->signalEvent(sem->getNativeEvent(), s.value);
+                if (cb)
+                {
+                    auto* cmdMtl = static_cast<CommandBufferMTL*>(cb);
+                    cmdMtl->submitToQueue(cmdMtl->getActiveSlot());
+                }
             }
-        }
 
-        const uint64_t target = m_submittedValue.fetch_add(1, std::memory_order_relaxed) + 1;
-        m_commandQueue->signalEvent(m_retirementEvent.get(), target);
+            for (const TimelinePoint& s : signals)
+            {
+                if (s.semaphore)
+                {
+                    auto* sem = static_cast<TimelineSemaphoreMTL*>(s.semaphore);
+                    m_commandQueue->signalEvent(sem->getNativeEvent(), s.value);
+                }
+            }
+
+            const uint64_t target = m_submittedValue.fetch_add(1, std::memory_order_relaxed) + 1;
+            m_commandQueue->signalEvent(m_retirementEvent.get(), target);
+        }
+        stampPendingDeletions();
     }
 }

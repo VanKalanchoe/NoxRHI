@@ -1,11 +1,10 @@
-// BindlessScene -- one Slang source (bindless_scene.slang) on Vulkan and Direct3D 12.
+// BindlessScene -- one Slang source (bindless_scene.slang) on Vulkan, Direct3D 12, and Metal 4.
 //
-//   BindlessScene.exe --vk      BindlessScene.exe --dx12
+//   BindlessScene.exe --vk      BindlessScene.exe --dx12      BindlessScene --metal
 //
-// 144 spinning cubes, each with its own texture from a bindless table, lit in an HDR target with a reverse-Z depth buffer
-// ("Scene" pass), tonemapped by a compute shader into a storage texture ("Tonemap"), then drawn to the swapchain ("Present").
-// Per-frame constants come from a CPU-written buffer, the cube and instances from GPU buffers. Inspired by the Nox engine's
-// deferred / PBR path and its tonemapping pass. Space pauses the animation.
+// 144 spinning cubes, each picking a mipmapped procedural texture from a 16-entry bindless table, lit in an RGBA16F HDR target
+// with a reverse-Z depth buffer ("Scene" pass), then ACES-tonemapped and vignetted directly to the sRGB swapchain ("Present").
+// Per-frame constants come from a CPU-written buffer, the cube and instances from GPU buffers. Space pauses the animation.
 
 #include "../Common/ExampleApp.h"
 
@@ -43,20 +42,16 @@ namespace
         uint64_t scene, instances, vertices, textures;
     };
 
-    struct PostPush
-    {
-        uint32_t hdrSlot, outputSlot, width, height;
-        float exposure;
-    };
-
     struct PresentPush
     {
-        uint32_t imageSlot;
+        uint32_t hdrSlot;
+        float exposure;
     };
 
     constexpr uint32_t kGrid = 12;
     constexpr uint32_t kInstanceCount = kGrid * kGrid;
     constexpr uint32_t kTextureSize = 128;
+    constexpr int kTextureKinds = 16;
 
     // A unit cube (-1..1), 6 faces x 2 counter-clockwise triangles, outward normals.
     std::vector<Vertex> MakeCube()
@@ -89,26 +84,35 @@ namespace
         return c(r) | (c(g) << 8) | (c(b) << 16) | (255u << 24);
     }
 
-    // Six procedural patterns, so every texture is recognisable on screen.
+    // 16 distinct procedural patterns, so the bindless table exercises real texture variety on screen.
     std::vector<uint32_t> MakePattern(int kind)
     {
+        const int base = kind % 8;
+        const bool alt = (kind >= 8);
         std::vector<uint32_t> pixels(kTextureSize * kTextureSize);
         for (uint32_t y = 0; y < kTextureSize; ++y)
             for (uint32_t x = 0; x < kTextureSize; ++x)
             {
                 const float u = (x + 0.5f) / kTextureSize, v = (y + 0.5f) / kTextureSize;
                 float r = 1, g = 1, b = 1;
-                switch (kind)
+                switch (base)
                 {
-                case 0: { const bool on = ((x / 16) + (y / 16)) & 1; r = g = b = on ? 0.95f : 0.25f; break; }                       // checker
-                case 1: { const uint32_t row = y / 16; const bool mortar = (y % 16) < 2 || ((x + (row & 1) * 16) % 32) < 2;           // bricks
-                          r = mortar ? 0.8f : 0.7f; g = mortar ? 0.8f : 0.3f; b = mortar ? 0.75f : 0.2f; break; }
-                case 2: { const bool on = ((x + y) / 12) & 1; r = on ? 0.95f : 0.15f; g = on ? 0.8f : 0.15f; b = 0.1f; break; }       // stripes
-                case 3: { const float dx = std::fmod(u * 6, 1.0f) - 0.5f, dy = std::fmod(v * 6, 1.0f) - 0.5f;                       // dots
-                          const bool dot = dx * dx + dy * dy < 0.09f; r = dot ? 0.1f : 0.9f; g = dot ? 0.6f : 0.9f; b = dot ? 0.9f : 0.9f; break; }
-                case 4: { const bool line = (x % 32) < 2 || (y % 32) < 2; r = line ? 0.1f : 0.85f; g = line ? 0.9f : 0.9f; b = line ? 0.4f : 0.85f; break; } // grid
-                default: { const float d = std::sqrt((u - 0.5f) * (u - 0.5f) + (v - 0.5f) * (v - 0.5f));                            // rings
-                           const bool on = int(d * 16) & 1; r = on ? 0.9f : 0.5f; g = on ? 0.3f : 0.1f; b = on ? 0.6f : 0.4f; break; }
+                case 0: { const uint32_t step = alt ? 8u : 16u; const bool on = ((x / step) + (y / step)) & 1; r = g = b = on ? 0.95f : 0.22f; break; }
+                case 1: { const uint32_t row = y / 16; const bool mortar = (y % 16) < 2 || ((x + (row & 1) * 16) % 32) < 2;
+                          r = mortar ? 0.8f : (alt ? 0.25f : 0.72f); g = mortar ? 0.8f : (alt ? 0.45f : 0.30f); b = mortar ? 0.78f : (alt ? 0.70f : 0.20f); break; }
+                case 2: { const uint32_t s = alt ? ((x + kTextureSize - y) / 10) : ((x + y) / 12); const bool on = s & 1;
+                          r = on ? (alt ? 0.20f : 0.95f) : 0.14f; g = on ? (alt ? 0.85f : 0.80f) : 0.14f; b = on ? (alt ? 0.90f : 0.12f) : 0.16f; break; }
+                case 3: { const float f = alt ? 8.0f : 6.0f; const float dx = std::fmod(u * f, 1.0f) - 0.5f, dy = std::fmod(v * f, 1.0f) - 0.5f;
+                          const bool dot = dx * dx + dy * dy < 0.09f; r = dot ? (alt ? 0.95f : 0.12f) : 0.90f; g = dot ? (alt ? 0.30f : 0.62f) : 0.90f; b = dot ? (alt ? 0.25f : 0.92f) : 0.90f; break; }
+                case 4: { const uint32_t step = alt ? 16u : 32u; const bool line = (x % step) < 2 || (y % step) < 2;
+                          r = line ? (alt ? 0.95f : 0.12f) : 0.86f; g = line ? (alt ? 0.55f : 0.90f) : 0.88f; b = line ? 0.25f : 0.86f; break; }
+                case 5: { const float d = std::sqrt((u - 0.5f) * (u - 0.5f) + (v - 0.5f) * (v - 0.5f)); const bool on = int(d * (alt ? 24.0f : 16.0f)) & 1;
+                          r = on ? (alt ? 0.25f : 0.90f) : 0.35f; g = on ? (alt ? 0.82f : 0.30f) : 0.14f; b = on ? (alt ? 0.60f : 0.62f) : 0.38f; break; }
+                case 6: { const float wave = std::sin((u * (alt ? 10.0f : 6.0f) + std::sin(v * 6.2831853f) * 0.4f) * 3.14159265f);
+                          const bool on = wave > 0.0f; r = on ? 0.88f : 0.18f; g = on ? (alt ? 0.82f : 0.52f) : 0.28f; b = on ? 0.22f : 0.68f; break; }
+                default: { const float ax = std::abs(std::fmod(u * 4.0f, 1.0f) - 0.5f), ay = std::abs(std::fmod(v * 4.0f, 1.0f) - 0.5f);
+                           const bool diamond = (ax + ay) < (alt ? 0.32f : 0.40f);
+                           r = diamond ? (alt ? 0.92f : 0.35f) : 0.22f; g = diamond ? (alt ? 0.72f : 0.88f) : 0.22f; b = diamond ? (alt ? 0.20f : 0.75f) : 0.28f; break; }
                 }
                 pixels[y * kTextureSize + x] = Rgba(r, g, b);
             }
@@ -124,7 +128,7 @@ public:
     void Init(nox::Host& host) override
     {
         std::vector<uint32_t> slots;
-        for (int kind = 0; kind < 6; ++kind)
+        for (int kind = 0; kind < kTextureKinds; ++kind)
         {
             const std::vector<uint32_t> pixels = MakePattern(kind);
             slots.push_back(host.CreateTexture(kTextureSize, kTextureSize, pixels.data(), m_Textures));
@@ -158,7 +162,6 @@ public:
 
         m_Scene.Create(host);
         m_ScenePipeline = host.Graphics("bindless_scene.slang", "vsScene", "psScene", { NRI_FORMAT_R16G16B16A16_SFLOAT });
-        m_Tonemap = host.Compute("bindless_scene.slang", "csTonemap");
         m_Present = host.Graphics("bindless_scene.slang", "vsFullscreen", "psPresent");
     }
 
@@ -182,7 +185,6 @@ public:
 
         const nri::RGTexture hdr = graph.CreateTexture("HDR", { .Format = NRI_FORMAT_R16G16B16A16_SFLOAT, .Usage = NRI_TEXTURE_USAGE_COLOR_ATTACHMENT });
         const nri::RGTexture depth = graph.CreateTexture("Depth", { .Format = NRI_FORMAT_NONE, .Usage = NRI_TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT });
-        const nri::RGTexture tonemapped = graph.CreateTexture("Tonemapped", { .Format = NRI_FORMAT_R16G16B16A16_SFLOAT, .Usage = NRI_TEXTURE_USAGE_STORAGE });
 
         graph.AddPass("Scene", nri::RGPassFlags::Raster,
             [&](nri::RGBuilder& b) {
@@ -198,34 +200,19 @@ public:
                 cmd.draw(36, kInstanceCount);
             });
 
-        graph.AddPass("Tonemap", nri::RGPassFlags::None,
-            [&](nri::RGBuilder& b) {
-                b.Read(hdr);
-                b.Write(tonemapped);
-            },
-            [this, &host, hdr, tonemapped, extent = frame.extent](nri::RGPassContext& ctx) {
-                nri::CommandBuffer& cmd = ctx.Cmd();
-                cmd.bindPipeline(NRI_PIPELINE_BIND_POINT_COMPUTE, m_Tonemap);
-                const PostPush push{ host.ImageSlot(ctx.Slot(hdr)), ctx.StorageSlot(tonemapped), extent.width, extent.height, 1.0f };
-                cmd.pushData(&push, sizeof(push));
-                cmd.dispatch((extent.width + 7) / 8, (extent.height + 7) / 8);
-            });
-
         host.Probe(graph, hdr, "HDR", 8, frame);
-        host.Probe(graph, tonemapped, "Tonemapped", 8, frame);
 
         graph.AddPass("Present", nri::RGPassFlags::Raster,
             [&](nri::RGBuilder& b) {
-                b.Read(tonemapped);
+                b.Read(hdr);
                 b.SwapchainTarget(host.swapchain, frame.imageIndex, NRI_LOAD_OP_DONT_CARE, NRI_STORE_OP_STORE);
                 b.SetRenderArea(frame.extent);
             },
-            [this, &host, tonemapped](nri::RGPassContext& ctx) {
+            [this, &host, hdr](nri::RGPassContext& ctx) {
                 nri::CommandBuffer& cmd = ctx.Cmd();
-                // (state carries over from the Scene pass in the same command buffer -- its back-face culling would cull this triangle)
                 nox::Host::SetRasterState(cmd, {});
                 cmd.bindPipeline(NRI_PIPELINE_BIND_POINT_GRAPHICS, m_Present);
-                const PresentPush push{ host.ImageSlot(ctx.Slot(tonemapped)) };
+                const PresentPush push{ host.ImageSlot(ctx.Slot(hdr)), 1.0f };
                 cmd.pushData(&push, sizeof(push));
                 cmd.draw(3);
             });
@@ -240,7 +227,6 @@ public:
     void Shutdown(nox::Host&) override
     {
         m_ScenePipeline.reset();
-        m_Tonemap.reset();
         m_Present.reset();
         m_Scene.Reset();
         m_Textures.clear();
@@ -255,7 +241,7 @@ private:
     uint64_t m_TextureTableRef = 0, m_VerticesRef = 0, m_InstancesRef = 0;
     uint32_t m_TextureCount = 0;
     nox::FrameConstants<Scene> m_Scene;
-    nri::Pipeline m_ScenePipeline, m_Tonemap, m_Present;
+    nri::Pipeline m_ScenePipeline, m_Present;
     float m_AnimTime = 0.0f;
     bool m_Paused = false;
 };

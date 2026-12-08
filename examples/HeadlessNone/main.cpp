@@ -1,4 +1,5 @@
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -7,7 +8,7 @@
 #include <NRIHPP/NRIExtensions.hpp>
 #include <NRIRenderGraph/RenderGraph.h>
 
-static int g_validationErrors = 0;
+static std::atomic<int> g_validationErrors{ 0 };
 
 static void NRI_CALL onNriLog(NriLogLevel level, const char* message, void* userData)
 {
@@ -15,7 +16,7 @@ static void NRI_CALL onNriLog(NriLogLevel level, const char* message, void* user
     const char* tag = level == NRI_LOG_ERROR ? "ERROR" : level == NRI_LOG_WARN ? "WARN" : "INFO";
     std::fprintf(stderr, "[HeadlessNone][%s] %s\n", tag, message);
     if (level == NRI_LOG_ERROR)
-        ++g_validationErrors;
+        g_validationErrors.fetch_add(1, std::memory_order_relaxed);
 }
 
 static void onRgLog(nri::RGLogLevel level, std::string_view message, void* userData)
@@ -24,7 +25,7 @@ static void onRgLog(nri::RGLogLevel level, std::string_view message, void* userD
     const char* tag = level == nri::RGLogLevel::Error ? "ERROR" : level == nri::RGLogLevel::Warn ? "WARN" : "INFO";
     std::fprintf(stderr, "[HeadlessNone][RG][%s] %.*s\n", tag, static_cast<int>(message.size()), message.data());
     if (level == nri::RGLogLevel::Error)
-        ++g_validationErrors;
+        g_validationErrors.fetch_add(1, std::memory_order_relaxed);
 }
 
 int main()
@@ -110,6 +111,7 @@ int main()
 
         constexpr nri::Extent2D kVirtualExtent{ 1280, 720 };
         constexpr uint64_t kTickCount = 5;
+        uint64_t executedTicks = 0;
         for (uint64_t tick = 0; tick < kTickCount; ++tick)
         {
             device.beginFrame(tick);
@@ -123,21 +125,28 @@ int main()
                 .Usage = NRI_TEXTURE_USAGE_COLOR_ATTACHMENT
             });
 
-            renderGraph.AddPass("NullNoOpPass", nri::RGPassFlags::Raster,
+            renderGraph.AddPass("NullNoOpPass", nri::RGPassFlags::Raster | nri::RGPassFlags::NeverCull,
                 [&](nri::RGBuilder& b)
                 {
                     b.ColorTarget(gbuffer, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_STORE, { 0.0f, 0.0f, 0.0f, 1.0f });
                     b.SetRenderArea(kVirtualExtent, nri::RGViewport::FlippedY);
                 },
-                [](nri::RGPassContext& ctx)
+                [&executedTicks](nri::RGPassContext& ctx)
                 {
                     (void)ctx.Cmd();
+                    ++executedTicks;
                 });
 
             renderGraph.Compile();
             const auto submissions = renderGraph.Execute(frameSlot);
             for (const auto& sub : submissions)
                 device.submit(sub.Queue, sub.CommandBuffers, sub.Waits, sub.Signals);
+        }
+        if (executedTicks != kTickCount)
+        {
+            std::fprintf(stderr, "[HeadlessNone] Expected %llu executed RenderGraph ticks, got %llu (pass was culled).\n",
+                         static_cast<unsigned long long>(kTickCount), static_cast<unsigned long long>(executedTicks));
+            return 1;
         }
 
         // RGPassFlags::OwnCommandBuffer: with one chunk planned (no parallel recording) the flagged pass still gets a command buffer of its
@@ -179,9 +188,10 @@ int main()
         renderGraph.ReleaseResources();
         device.waitIdle();
 
-        if (g_validationErrors > 0)
+        const int errors = g_validationErrors.load(std::memory_order_relaxed);
+        if (errors > 0)
         {
-            std::fprintf(stderr, "[HeadlessNone] Validation errors encountered: %d\n", g_validationErrors);
+            std::fprintf(stderr, "[HeadlessNone] Validation errors encountered: %d\n", errors);
             return 1;
         }
 

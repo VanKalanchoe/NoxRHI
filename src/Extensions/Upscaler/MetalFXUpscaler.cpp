@@ -121,22 +121,45 @@ namespace NRI
 
         ~Impl()
         {
-            if (device && device->getAPI() == GraphicsAPI::Metal && unpackedRoughnessTex)
+            if (device && device->getAPI() == GraphicsAPI::Metal)
             {
                 auto& devMtl = static_cast<DeviceMTL&>(*device);
                 auto oldTex = std::move(unpackedRoughnessTex);
-                devMtl.enqueueDeferredDeletion([&devMtl, oldTex = std::move(oldTex)]() mutable
+                auto oldTemporal = std::move(temporalScaler);
+                auto oldDenoised = std::move(denoisedScaler);
+                auto oldSpatial = std::move(spatialScaler);
+                auto oldArgTable = std::move(unpackArgTable);
+                auto oldPso = std::move(unpackRoughnessPso);
+                auto oldFence = std::move(fence);
+                devMtl.enqueueDeferredDeletion([&devMtl,
+                                                oldTex = std::move(oldTex),
+                                                oldTemporal = std::move(oldTemporal),
+                                                oldDenoised = std::move(oldDenoised),
+                                                oldSpatial = std::move(oldSpatial),
+                                                oldArgTable = std::move(oldArgTable),
+                                                oldPso = std::move(oldPso),
+                                                oldFence = std::move(oldFence)]() mutable
                 {
-                    devMtl.removeResidentAllocation(oldTex.get());
+                    if (oldTex)
+                        devMtl.removeResidentAllocation(oldTex.get());
                     oldTex.reset();
+                    oldTemporal.reset();
+                    oldDenoised.reset();
+                    oldSpatial.reset();
+                    oldArgTable.reset();
+                    oldPso.reset();
+                    oldFence.reset();
                 });
             }
-            temporalScaler.reset();
-            denoisedScaler.reset();
-            spatialScaler.reset();
-            unpackArgTable.reset();
-            unpackRoughnessPso.reset();
-            fence.reset();
+            else
+            {
+                temporalScaler.reset();
+                denoisedScaler.reset();
+                spatialScaler.reset();
+                unpackArgTable.reset();
+                unpackRoughnessPso.reset();
+                fence.reset();
+            }
         }
 
         DeviceMTL* getDeviceMTL() const
@@ -333,12 +356,23 @@ namespace NRI
                 m_impl->colorFmt = colorFmt; m_impl->outFmt = outFmt; m_impl->hdr = isHdr;
             }
 
+            if (m_impl->fence)
+            {
+                MTL4::ComputeCommandEncoder* enc = cmdMtl.ensureComputeEncoder();
+                enc->barrierAfterQueueStages(
+                    MTL::StageVertex | MTL::StageFragment | MTL::StageObject | MTL::StageMesh |
+                    MTL::StageDispatch | MTL::StageBlit | MTL::StageAccelerationStructure,
+                    MTL::StageDispatch,
+                    MTL4::VisibilityOptionDevice);
+                enc->updateFence(m_impl->fence.get(), MTL::StageDispatch);
+            }
             cmdMtl.endComputeEncoder();
             devMtl->commitResidencySetIfNeeded();
             m_impl->spatialScaler->setColorTexture(mtlInColor);
             m_impl->spatialScaler->setOutputTexture(mtlOutColor);
             m_impl->spatialScaler->setInputContentWidth(inW);
             m_impl->spatialScaler->setInputContentHeight(inH);
+            m_impl->spatialScaler->setFence(m_impl->fence.get());
             m_impl->spatialScaler->encodeToCommandBuffer(cmdMtl.getCurrentRecordingCommandBuffer());
             cmdMtl.retainExternalObject(m_impl->spatialScaler.get());
             cmdMtl.markExternalWorkEncoded();
@@ -525,6 +559,11 @@ namespace NRI
         if (needUnpackRoughness)
         {
             MTL4::ComputeCommandEncoder* enc = cmdMtl.ensureComputeEncoder();
+            enc->barrierAfterQueueStages(
+                MTL::StageVertex | MTL::StageFragment | MTL::StageObject | MTL::StageMesh |
+                MTL::StageDispatch | MTL::StageBlit | MTL::StageAccelerationStructure,
+                MTL::StageDispatch,
+                MTL4::VisibilityOptionDevice);
             enc->setComputePipelineState(m_impl->unpackRoughnessPso.get());
             m_impl->unpackArgTable->setTexture(mtlNormal->gpuResourceID(), 0);
             m_impl->unpackArgTable->setTexture(mtlRoughness->gpuResourceID(), 1);

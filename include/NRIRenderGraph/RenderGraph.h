@@ -65,6 +65,9 @@ namespace nri
         void SwapchainTarget(NriSwapchain swapchain, uint32_t imageIndex, LoadOp load, StoreOp store, ClearColor clear = {});
         void SetRenderArea(Extent2D area, RGViewport viewport = RGViewport::FlippedY);
         void RecordExclusive(const char* key);
+        // Declares an explicit ordering + liveness dependency on an earlier pass (for passes whose GPU state is managed
+        // externally, e.g. ImGui geometry upload -> ImGui draw, without allocating synthetic dummy resources).
+        void DependsOn(RGPass pass);
 
     private:
         friend class RenderGraph;
@@ -140,12 +143,13 @@ namespace nri
         bool WasHistoryReset(const char* key) const;
 
         template <typename SetupCallback, typename ExecuteCallback>
-        void AddPass(const char* name, RGPassFlags flags, SetupCallback&& setup, ExecuteCallback&& execute)
+        RGPass AddPass(const char* name, RGPassFlags flags, SetupCallback&& setup, ExecuteCallback&& execute)
         {
             const uint32_t passIndex = BeginPass(name, flags);
             RGBuilder builder(*this, passIndex);
             setup(builder);
             StoreExecute(passIndex, std::forward<ExecuteCallback>(execute));
+            return RGPass{ passIndex, m_FrameId };
         }
 
         void PushGroup(const char* name);
@@ -261,6 +265,7 @@ namespace nri
             const char* Name = nullptr;
             RGPassFlags Flags = RGPassFlags::None;
             std::vector<ResourceAccess> Accesses;
+            std::vector<uint32_t> Dependencies;
             std::vector<Attachment> ColorTargets;
             Attachment DepthTarget;
             NriSwapchain Swapchain = nullptr;
@@ -280,6 +285,8 @@ namespace nri
             float RecordMs = 0.0f;
             bool Culled = false;
             bool SynchronizeAfter = false;
+            bool SwapchainFirstUse = false;
+            bool SwapchainLastUse = false;
             uint32_t FirstTextureBarrier = 0;
             uint32_t TextureBarrierCount = 0;
             uint32_t FirstBufferBarrier = 0;
@@ -446,7 +453,7 @@ namespace nri
         std::vector<RGSubmission> m_Submissions;
         std::vector<std::vector<TimelinePoint>> m_SubmissionWaits;
         std::vector<std::vector<TimelinePoint>> m_SubmissionSignals;
-        std::unordered_map<const char*, float> m_PassRecordMs;
+        std::unordered_map<std::string, float> m_PassRecordMs;
 
         uint32_t m_InspectedTexture = RGInvalidIndex;
         std::function<void(RGPassContext& context)> m_Inspector;
@@ -487,6 +494,6 @@ namespace nri
         std::vector<std::pair<uint32_t, ResourceState>> m_PassStatesScratch;
         std::vector<uint32_t> m_AllocationOrderScratch;
         std::vector<uint32_t> m_PlanStackScratch;
-        std::unordered_map<const char*, uint32_t> m_ScopeIds;
+        std::unordered_map<std::string, uint32_t> m_ScopeIds;
     };
 }

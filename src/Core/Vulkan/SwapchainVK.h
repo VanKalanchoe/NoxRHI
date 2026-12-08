@@ -23,9 +23,9 @@ namespace NRI
         uint32_t getImageCount() const { return static_cast<uint32_t>(m_swapChainImages.size()); }
         FrameResult acquireNextImage(uint32_t frameIndex, uint32_t& outImageIndex) override;
         FrameResult present(uint32_t frameIndex, uint32_t imageIndex) override;
-        const vk::raii::Semaphore& getPresentCompleteSemaphore(uint32_t frameIndex) const { return m_presentCompleteSemaphores[frameIndex]; }
+        const vk::raii::Semaphore& getPresentCompleteSemaphore(uint32_t frameIndex) const { return m_presentCompleteSemaphores[frameIndex % MAX_FRAMES_IN_FLIGHT]; }
         const vk::raii::Semaphore& getRenderFinishedSemaphore(uint32_t imageIndex) const { return m_renderFinishedSemaphores[imageIndex]; }
-        const vk::raii::Fence& getInFlightFence(uint32_t frameIndex) const { return m_inFlightFences[frameIndex]; }
+        const vk::raii::Fence& getInFlightFence(uint32_t frameIndex) const { return m_inFlightFences[frameIndex % MAX_FRAMES_IN_FLIGHT]; }
         
     private:
         void createSwapChain(const SwapchainDesc& desc);
@@ -54,6 +54,6 @@ namespace NRI
         std::vector<vk::raii::Semaphore> m_renderFinishedSemaphores;
         std::vector<vk::raii::Fence> m_inFlightFences;
         
-        const size_t MAX_FRAMES_IN_FLIGHT = 2; // Match your configuration
+        static constexpr size_t MAX_FRAMES_IN_FLIGHT = 4; // Matches D3D12/Metal (indexed modulo)
     };
 }

@@ -268,10 +268,15 @@ namespace NRI
             .signalSemaphoreCount = 1,
             .pSignalSemaphores = &semaphore
         };
-        m_sparseQueue->bindSparse(bindInfo, nullptr);
-        m_sparseValue = signalValue;
-        if (!retired.empty())
-            m_sparseRetired.emplace_back(std::move(retired), signalValue);
+        {
+            const QueueType sparseQueueType = (m_sparseQueue == &m_transferQueue) ? QueueType::Transfer : QueueType::Graphics;
+            std::lock_guard sparseLock(m_sparseMutex);
+            std::lock_guard queueLock(m_queueMutexes[static_cast<size_t>(sparseQueueType)]);
+            m_sparseQueue->bindSparse(bindInfo, nullptr);
+            m_sparseValue = signalValue;
+            if (!retired.empty())
+                m_sparseRetired.emplace_back(std::move(retired), signalValue);
+        }
         return true;
     }
 
@@ -604,12 +609,34 @@ namespace NRI
     void DeviceVK::pickPhysicalDevice()
     {
         std::vector<vk::raii::PhysicalDevice> physicalDevices = m_instance.enumeratePhysicalDevices();
-        auto const devIter = std::ranges::find_if(physicalDevices, [&](auto const& physicalDevice) { return isDeviceSuitable(physicalDevice); });
-        if (devIter == physicalDevices.end())
+        const vk::raii::PhysicalDevice* best = nullptr;
+        uint64_t bestScore = 0;
+        for (const auto& pd : physicalDevices)
+        {
+            if (!isDeviceSuitable(pd))
+                continue;
+            const auto props = pd.getProperties();
+            const auto memProps = pd.getMemoryProperties();
+            uint64_t deviceLocalMb = 0;
+            for (uint32_t i = 0; i < memProps.memoryHeapCount; ++i)
+            {
+                if (memProps.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal)
+                    deviceLocalMb += memProps.memoryHeaps[i].size >> 20;
+            }
+            const uint64_t typeBonus = (props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) ? (1ull << 40)
+                                     : (props.deviceType == vk::PhysicalDeviceType::eIntegratedGpu) ? (1ull << 30) : 0ull;
+            const uint64_t score = typeBonus + deviceLocalMb;
+            if (!best || score > bestScore)
+            {
+                best = &pd;
+                bestScore = score;
+            }
+        }
+        if (!best)
         {
             throw std::runtime_error("failed to find a suitable GPU!");
         }
-        m_physicalDevice = *devIter;
+        m_physicalDevice = *best;
     }
 
     void DeviceVK::createLogicalDevice(const DeviceInitDesc& desc)
@@ -916,6 +943,31 @@ namespace NRI
                                                                        : std::string("none (compute runs on the graphics queue)"));
 
         VULKAN_HPP_DEFAULT_DISPATCHER.init(*m_instance, vkGetInstanceProcAddr, *m_device, vkGetDeviceProcAddr);
+
+        // Populate actual hardware capability flags from the chosen physical device.
+        {
+            auto propChain = m_physicalDevice.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceSubgroupProperties>();
+            const auto& baseProps = propChain.get<vk::PhysicalDeviceProperties2>().properties;
+            const auto& subgroupProps = propChain.get<vk::PhysicalDeviceSubgroupProperties>();
+            auto featChain = m_physicalDevice.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features>();
+            const auto& baseFeats = featChain.get<vk::PhysicalDeviceFeatures2>().features;
+            const auto& vk12Feats = featChain.get<vk::PhysicalDeviceVulkan12Features>();
+
+            m_features = {};
+            m_features.rayQuery = true;
+            m_features.rayTracingPipelines = true;
+            m_features.hardwareRayTracing = true;
+            m_features.meshShaders = supportsMeshShaders();
+            m_features.sparseBuffers = supportsSparseBuffers();
+            m_features.multiDrawIndirectCount = true;
+            m_features.timestampQueries = (baseProps.limits.timestampComputeAndGraphics != VK_FALSE);
+            m_features.passBoundaryTimestampsOnly = false;
+            m_features.unifiedMemory = (baseProps.deviceType == vk::PhysicalDeviceType::eIntegratedGpu);
+            m_features.shaderFloat16 = (vk12Feats.shaderFloat16 != VK_FALSE);
+            m_features.shaderInt64 = (baseFeats.shaderInt64 != VK_FALSE);
+            m_features.waveSize = subgroupProps.subgroupSize;
+            m_features.maxPushDataSize = std::min<uint32_t>(256u, baseProps.limits.maxPushConstantsSize);
+        }
 
         if (m_diagnosticsEnabled)
         {
@@ -1251,23 +1303,26 @@ namespace NRI
         auto* cmdBufferVK = static_cast<CommandBufferVK*>(&cmdBuffer);
         vk::raii::CommandBuffer& nativeCB = cmdBufferVK->getNativeBuffer(slotIndex);
 
-        const uint64_t nextVal = m_submittedValues[0].fetch_add(1, std::memory_order_relaxed) + 1;
-        const vk::CommandBufferSubmitInfo cmdInfo{ .commandBuffer = *nativeCB };
-        const vk::SemaphoreSubmitInfo retireSignal{
-            .semaphore = *m_retirementSemaphores[0],
-            .value = nextVal,
-            .stageMask = vk::PipelineStageFlagBits2::eAllCommands
-        };
-        const vk::SubmitInfo2 submitInfo{
-            .commandBufferInfoCount = 1,
-            .pCommandBufferInfos = &cmdInfo,
-            .signalSemaphoreInfoCount = 1,
-            .pSignalSemaphoreInfos = &retireSignal
-        };
+        {
+            std::lock_guard queueLock(m_queueMutexes[0]);
+            const uint64_t nextVal = m_submittedValues[0].fetch_add(1, std::memory_order_relaxed) + 1;
+            const vk::CommandBufferSubmitInfo cmdInfo{ .commandBuffer = *nativeCB };
+            const vk::SemaphoreSubmitInfo retireSignal{
+                .semaphore = *m_retirementSemaphores[0],
+                .value = nextVal,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands
+            };
+            const vk::SubmitInfo2 submitInfo{
+                .commandBufferInfoCount = 1,
+                .pCommandBufferInfos = &cmdInfo,
+                .signalSemaphoreInfoCount = 1,
+                .pSignalSemaphoreInfos = &retireSignal
+            };
 
-        m_device.resetFences(*m_submitFence);
-        m_queue.submit2(submitInfo, *m_submitFence);
-        (void)m_device.waitForFences(*m_submitFence, vk::True, UINT64_MAX);
+            m_device.resetFences(*m_submitFence);
+            m_queue.submit2(submitInfo, *m_submitFence);
+            (void)m_device.waitForFences(*m_submitFence, vk::True, UINT64_MAX);
+        }
         collectDeferredDeletions();
     }
 
@@ -1276,54 +1331,61 @@ namespace NRI
     {
         auto* vkSwap = static_cast<SwapchainVK*>(&swapchain);
 
-        m_submitScratch.clear();
+        std::vector<vk::CommandBufferSubmitInfo> submitScratch;
+        submitScratch.reserve(cmdBuffers.size());
         for (CommandBuffer* cmdBuffer : cmdBuffers)
-            m_submitScratch.push_back(vk::CommandBufferSubmitInfo{ .commandBuffer = *static_cast<CommandBufferVK*>(cmdBuffer)->getNativeBuffer(0) });
+            submitScratch.push_back(vk::CommandBufferSubmitInfo{ .commandBuffer = *static_cast<CommandBufferVK*>(cmdBuffer)->getActiveNativeBuffer() });
 
-        m_waitScratch.clear();
-        m_waitScratch.push_back(vk::SemaphoreSubmitInfo{
+        std::vector<vk::SemaphoreSubmitInfo> waitScratch;
+        waitScratch.reserve(1 + timelineWaits.size());
+        waitScratch.push_back(vk::SemaphoreSubmitInfo{
             .semaphore = *vkSwap->getPresentCompleteSemaphore(frameIndex),
             .stageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput
         });
         for (const TimelinePoint& point : timelineWaits)
         {
-            m_waitScratch.push_back(vk::SemaphoreSubmitInfo{
+            waitScratch.push_back(vk::SemaphoreSubmitInfo{
                 .semaphore = *static_cast<TimelineSemaphoreVK*>(point.semaphore)->getNativeSemaphore(),
                 .value = point.value,
                 .stageMask = vk::PipelineStageFlagBits2::eAllCommands
             });
         }
 
-        const uint64_t nextVal = m_submittedValues[0].fetch_add(1, std::memory_order_relaxed) + 1;
-        const std::array<vk::SemaphoreSubmitInfo, 2> signals = {
-            vk::SemaphoreSubmitInfo{
-                .semaphore = *vkSwap->getRenderFinishedSemaphore(imageIndex),
-                .stageMask = vk::PipelineStageFlagBits2::eAllCommands
-            },
-            vk::SemaphoreSubmitInfo{
-                .semaphore = *m_retirementSemaphores[0],
-                .value = nextVal,
-                .stageMask = vk::PipelineStageFlagBits2::eAllCommands
-            }
-        };
+        {
+            std::lock_guard queueLock(m_queueMutexes[0]);
+            const uint64_t nextVal = m_submittedValues[0].fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::array<vk::SemaphoreSubmitInfo, 2> signals = {
+                vk::SemaphoreSubmitInfo{
+                    .semaphore = *vkSwap->getRenderFinishedSemaphore(imageIndex),
+                    .stageMask = vk::PipelineStageFlagBits2::eAllCommands
+                },
+                vk::SemaphoreSubmitInfo{
+                    .semaphore = *m_retirementSemaphores[0],
+                    .value = nextVal,
+                    .stageMask = vk::PipelineStageFlagBits2::eAllCommands
+                }
+            };
 
-        const vk::SubmitInfo2 submitInfo{
-            .waitSemaphoreInfoCount = static_cast<uint32_t>(m_waitScratch.size()),
-            .pWaitSemaphoreInfos = m_waitScratch.data(),
-            .commandBufferInfoCount = static_cast<uint32_t>(m_submitScratch.size()),
-            .pCommandBufferInfos = m_submitScratch.data(),
-            .signalSemaphoreInfoCount = static_cast<uint32_t>(signals.size()),
-            .pSignalSemaphoreInfos = signals.data()
-        };
-        m_queue.submit2(submitInfo, *vkSwap->getInFlightFence(frameIndex));
+            const vk::SubmitInfo2 submitInfo{
+                .waitSemaphoreInfoCount = static_cast<uint32_t>(waitScratch.size()),
+                .pWaitSemaphoreInfos = waitScratch.data(),
+                .commandBufferInfoCount = static_cast<uint32_t>(submitScratch.size()),
+                .pCommandBufferInfos = submitScratch.data(),
+                .signalSemaphoreInfoCount = static_cast<uint32_t>(signals.size()),
+                .pSignalSemaphoreInfos = signals.data()
+            };
+            m_queue.submit2(submitInfo, *vkSwap->getInFlightFence(frameIndex));
+        }
+        stampPendingDeletions();
     }
 
     void DeviceVK::submit(QueueType queue, std::span<CommandBuffer* const> cmdBuffers, std::span<const TimelinePoint> waits,
                           std::span<const TimelinePoint> signals)
     {
-        m_submitScratch.clear();
+        std::vector<vk::CommandBufferSubmitInfo> submitScratch;
+        submitScratch.reserve(cmdBuffers.size());
         for (CommandBuffer* cmdBuffer : cmdBuffers)
-            m_submitScratch.push_back(vk::CommandBufferSubmitInfo{ .commandBuffer = *static_cast<CommandBufferVK*>(cmdBuffer)->getNativeBuffer(0) });
+            submitScratch.push_back(vk::CommandBufferSubmitInfo{ .commandBuffer = *static_cast<CommandBufferVK*>(cmdBuffer)->getActiveNativeBuffer() });
 
         auto toSubmitInfo = [](const TimelinePoint& point)
         {
@@ -1333,9 +1395,10 @@ namespace NRI
                 .stageMask = vk::PipelineStageFlagBits2::eAllCommands
             };
         };
-        m_waitScratch.clear();
+        std::vector<vk::SemaphoreSubmitInfo> waitScratch;
+        waitScratch.reserve(waits.size());
         for (const TimelinePoint& point : waits)
-            m_waitScratch.push_back(toSubmitInfo(point));
+            waitScratch.push_back(toSubmitInfo(point));
 
         QueueType effectiveQueue = QueueType::Graphics;
         vk::raii::Queue* target = &m_queue;
@@ -1351,32 +1414,38 @@ namespace NRI
         }
 
         const size_t queueIdx = static_cast<size_t>(effectiveQueue);
-        const uint64_t nextVal = m_submittedValues[queueIdx].fetch_add(1, std::memory_order_relaxed) + 1;
+        {
+            std::lock_guard queueLock(m_queueMutexes[queueIdx]);
+            const uint64_t nextVal = m_submittedValues[queueIdx].fetch_add(1, std::memory_order_relaxed) + 1;
 
-        m_signalScratch.clear();
-        for (const TimelinePoint& point : signals)
-            m_signalScratch.push_back(toSubmitInfo(point));
-        m_signalScratch.push_back(vk::SemaphoreSubmitInfo{
-            .semaphore = *m_retirementSemaphores[queueIdx],
-            .value = nextVal,
-            .stageMask = vk::PipelineStageFlagBits2::eAllCommands
-        });
+            std::vector<vk::SemaphoreSubmitInfo> signalScratch;
+            signalScratch.reserve(signals.size() + 1);
+            for (const TimelinePoint& point : signals)
+                signalScratch.push_back(toSubmitInfo(point));
+            signalScratch.push_back(vk::SemaphoreSubmitInfo{
+                .semaphore = *m_retirementSemaphores[queueIdx],
+                .value = nextVal,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands
+            });
 
-        const vk::SubmitInfo2 submitInfo{
-            .waitSemaphoreInfoCount = static_cast<uint32_t>(m_waitScratch.size()),
-            .pWaitSemaphoreInfos = m_waitScratch.data(),
-            .commandBufferInfoCount = static_cast<uint32_t>(m_submitScratch.size()),
-            .pCommandBufferInfos = m_submitScratch.data(),
-            .signalSemaphoreInfoCount = static_cast<uint32_t>(m_signalScratch.size()),
-            .pSignalSemaphoreInfos = m_signalScratch.data()
-        };
-        target->submit2(submitInfo);
+            const vk::SubmitInfo2 submitInfo{
+                .waitSemaphoreInfoCount = static_cast<uint32_t>(waitScratch.size()),
+                .pWaitSemaphoreInfos = waitScratch.data(),
+                .commandBufferInfoCount = static_cast<uint32_t>(submitScratch.size()),
+                .pCommandBufferInfos = submitScratch.data(),
+                .signalSemaphoreInfoCount = static_cast<uint32_t>(signalScratch.size()),
+                .pSignalSemaphoreInfos = signalScratch.data()
+            };
+            target->submit2(submitInfo);
+        }
+        stampPendingDeletions();
     }
 
     void DeviceVK::waitIdle()
     {
         if (!*m_device)
             return;
+        std::scoped_lock allQueues(m_queueMutexes[0], m_queueMutexes[1], m_queueMutexes[2]);
         // (vkDeviceWaitIdle is one of Streamline's mandatory hooks under manual hooking)
         if (const StreamlineVulkanHooks* hooks = getStreamlineVulkanHooks())
             reinterpret_cast<PFN_vkDeviceWaitIdle>(hooks->vkDeviceWaitIdle)(static_cast<VkDevice>(*m_device));

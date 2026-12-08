@@ -1,6 +1,6 @@
-// BindlessScene: instanced, lit, textured cubes rendered to an HDR target with a reverse-Z depth buffer, tonemapped by a compute shader
-// into a storage texture, then drawn to the swapchain. One source for Vulkan and D3D12 (nox_gpu.slang):
-//   - per-frame constants in a CPU-written buffer (BufferRef: Vulkan address / D3D12 SRV on an upload-heap buffer);
+// BindlessScene: instanced, lit, textured cubes rendered to an HDR target with a reverse-Z depth buffer, then ACES-tonemapped
+// and vignetted directly onto the sRGB swapchain. One source for Vulkan, D3D12, and Metal 4 (nox_gpu.slang):
+//   - per-frame constants in a CPU-written buffer (BufferRef: Vulkan address / D3D12 & Metal SRV);
 //   - per-instance data and the cube's vertices in GPU buffers (vertex pulling, no vertex buffers);
 //   - each instance picks its texture from a bindless table -- an index that differs within a draw (nox_gpu.slang's SampleNonUniform).
 
@@ -94,13 +94,15 @@ float4 psScene(VertexOut input, uniform ScenePush pc) : SV_Target
 {
     const Scene scene = pc.scene[0];
     // The texture slot differs between instances drawn by one call, and so within a wave: a non-uniform index (SampleNonUniform).
-    const uint slot = pc.textures[input.texture % scene.textureCount];
+    const uint texIdx = scene.textureCount > 0 ? (input.texture % scene.textureCount) : 0;
+    const uint slot = pc.textures[texIdx];
     const float3 albedo = SampleNonUniform(slot, Sampler(0 /* linear repeat */), input.uv).rgb * input.tint;
 
     const float3 n = normalize(input.normal);
     const float3 l = scene.lightDirection.xyz;
     const float3 v = normalize(scene.cameraPosition.xyz - input.worldPosition);
-    const float3 h = normalize(l + v);
+    const float3 lv = l + v;
+    const float3 h = dot(lv, lv) > 1e-8 ? normalize(lv) : n;
     const float diffuse = saturate(dot(n, l));
     const float specular = pow(saturate(dot(n, h)), 48.0) * diffuse;
     const float rim = pow(1.0 - saturate(dot(n, v)), 4.0) * 0.4;
@@ -108,38 +110,12 @@ float4 psScene(VertexOut input, uniform ScenePush pc) : SV_Target
     return float4(color, 1.0);
 }
 
-// --- post: tonemap (ACES fit) + vignette, compute, into a storage texture ---------------------------------------------------------------
-
-struct PostPush
-{
-    uint hdrSlot;     // the HDR target, sampled (image heap offset included)
-    uint outputSlot;  // the tonemapped result, storage
-    uint width, height;
-    float exposure;
-};
-
-float3 Aces(float3 x)
-{
-    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
-}
-
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void csTonemap(uint3 id : SV_DispatchThreadID, uniform PostPush pc)
-{
-    if (id.x >= pc.width || id.y >= pc.height)
-        return;
-    const float3 hdr = Tex2D(pc.hdrSlot).Load(int3(id.xy, 0)).rgb;
-    const float2 uv = (float2(id.xy) + 0.5) / float2(pc.width, pc.height);
-    const float vignette = 1.0 - 0.35 * dot(uv - 0.5, uv - 0.5) * 2.0;
-    RWTex2D(pc.outputSlot)[id.xy] = float4(Aces(hdr * pc.exposure) * vignette, 1.0); // linear: the sRGB swapchain encodes it
-}
-
-// --- present: a fullscreen triangle sampling the tonemapped image ---------------------------------------------------------------------
+// --- present: fullscreen triangle applying vignette + ACES tonemap directly from HDR to the sRGB swapchain ----------------------------
 
 struct PresentPush
 {
-    uint imageSlot;
+    uint hdrSlot; // the HDR target, sampled (image heap offset included)
+    float exposure;
 };
 
 struct FullscreenOut
@@ -148,11 +124,16 @@ struct FullscreenOut
     float2 uv : TEXCOORD0;
 };
 
+float3 Aces(float3 x)
+{
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
 [shader("vertex")]
 FullscreenOut vsFullscreen(uint vertexId : SV_VertexID)
 {
-    // One triangle covering the screen (clockwise: draw it with culling off); uv (0,0) at the top-left on both APIs (NDC +Y is up).
-    const float2 uv = float2((vertexId << 1) & 2, vertexId & 2);
+    // Counter-clockwise fullscreen triangle in +Y-up NDC; uv (0,0) at the top-left on all APIs.
+    const float2 uv = float2(vertexId & 2, (vertexId << 1) & 2);
     FullscreenOut o;
     o.position = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
     o.uv = uv;
@@ -162,5 +143,9 @@ FullscreenOut vsFullscreen(uint vertexId : SV_VertexID)
 [shader("fragment")]
 float4 psPresent(FullscreenOut input, uniform PresentPush pc) : SV_Target
 {
-    return Tex2D(pc.imageSlot).Sample(Sampler(1 /* linear clamp */), input.uv);
+    const float3 hdr = Tex2D(pc.hdrSlot).Sample(Sampler(1 /* linear clamp */), input.uv).rgb;
+    const float2 centered = input.uv - 0.5;
+    const float vignette = saturate(1.0 - 0.35 * dot(centered, centered) * 2.0);
+    // Vignette is applied in linear HDR before ACES; the sRGB swapchain applies the OETF.
+    return float4(Aces(hdr * pc.exposure * vignette), 1.0);
 }

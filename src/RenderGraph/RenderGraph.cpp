@@ -283,6 +283,16 @@ namespace nri
         m_Graph.m_Passes[m_PassIndex].ExclusiveMask |= 1u << m_Graph.GetExclusiveKeyBit(key);
     }
 
+    void RGBuilder::DependsOn(RGPass pass)
+    {
+        if (!pass.IsValid())
+            return;
+        if (m_Graph.m_ValidationEnabled)
+            m_Graph.ValidateHandle(pass.Frame, m_Graph.m_Passes[m_PassIndex].Name);
+        RGAssertCheck(pass.Index < m_PassIndex, "RGBuilder::DependsOn: pass can only depend on an earlier pass");
+        m_Graph.m_Passes[m_PassIndex].Dependencies.push_back(pass.Index);
+    }
+
     // ---------------------------------------------------------------------------------------------------------------
     // RenderGraph: frame and resources
 
@@ -519,8 +529,13 @@ namespace nri
             entry.ReadOnly = access == RGImportAccess::ReadOnly;
             entry.Key.Width = nriGetTextureWidth(texture);
             entry.Key.Height = nriGetTextureHeight(texture);
+            entry.Key.MipLevels = nriGetTextureMipLevels(texture);
             entry.Texture = texture;
             m_Textures.push_back(entry);
+        }
+        else if (access == RGImportAccess::ReadWrite)
+        {
+            m_Textures[found->second].ReadOnly = false;
         }
         return { found->second, m_FrameId };
     }
@@ -610,6 +625,7 @@ namespace nri
         pass.Name = name;
         pass.Flags = flags;
         pass.Accesses.clear();
+        pass.Dependencies.clear();
         pass.ColorTargets.clear();
         pass.DepthTarget = {};
         pass.Swapchain = nullptr;
@@ -687,16 +703,21 @@ namespace nri
         };
 
         m_ResourceRead.assign(textureCount + m_Buffers.size(), false);
+        std::vector<bool> passNeeded(m_PassCount, false);
         for (uint32_t index = m_PassCount; index-- > 0;)
         {
             Pass& pass = m_Passes[index];
-            bool needed = HasSideEffects(pass);
+            bool needed = passNeeded[index] || HasSideEffects(pass);
             for (size_t i = 0; !needed && i < pass.Accesses.size(); ++i)
                 needed = pass.Accesses[i].IsWrite && m_ResourceRead[resourceKey(pass.Accesses[i])];
 
             pass.Culled = !needed;
             if (!needed)
                 continue;
+
+            for (uint32_t dep : pass.Dependencies)
+                if (dep < index)
+                    passNeeded[dep] = true;
 
             for (const ResourceAccess& access : pass.Accesses)
             {
@@ -708,11 +729,30 @@ namespace nri
                 Log(RGLogLevel::Error, std::format("RenderGraph: raster pass '{}' has no render area", pass.Name));
         }
 
+        // Track first/last non-culled pass per swapchain so multi-pass swapchain rendering
+        // does not transition UNDEFINED -> COLOR_ATTACHMENT (discarding earlier passes) mid-frame.
+        std::unordered_map<NriSwapchain, uint32_t> lastSwapchainPass;
         for (uint32_t index = 0; index < m_PassCount; ++index)
         {
-            const Pass& pass = m_Passes[index];
+            Pass& pass = m_Passes[index];
+            pass.SwapchainFirstUse = false;
+            pass.SwapchainLastUse = false;
             if (pass.Culled)
                 continue;
+
+            if (pass.Swapchain)
+            {
+                auto [it, inserted] = lastSwapchainPass.try_emplace(pass.Swapchain, index);
+                if (inserted)
+                {
+                    pass.SwapchainFirstUse = true;
+                }
+                else
+                {
+                    m_Passes[it->second].SynchronizeAfter = true;
+                    it->second = index;
+                }
+            }
 
             for (const ResourceAccess& access : pass.Accesses)
             {
@@ -721,6 +761,11 @@ namespace nri
                 firstPass = std::min(firstPass, index);
                 lastPass = std::max(lastPass, index);
             }
+        }
+        for (const auto& [sc, lastIdx] : lastSwapchainPass)
+        {
+            (void)sc;
+            m_Passes[lastIdx].SwapchainLastUse = true;
         }
         PlanQueues();
         AllocateTransients();
@@ -745,6 +790,10 @@ namespace nri
             Pass& pass = m_Passes[index];
             if (pass.Culled)
                 continue;
+
+            for (uint32_t dep : pass.Dependencies)
+                if (dep < index && !m_Passes[dep].Culled)
+                    m_Passes[dep].SynchronizeAfter = true;
 
             for (const ResourceAccess& access : pass.Accesses)
             {
@@ -1260,9 +1309,12 @@ namespace nri
             if (pass.Culled)
                 continue;
 
-            auto [found, inserted] = m_PassRecordMs.try_emplace(pass.Name, pass.RecordMs);
-            if (!inserted)
-                found->second += (pass.RecordMs - found->second) * 0.1f;
+            if (pass.Name)
+            {
+                auto [found, inserted] = m_PassRecordMs.try_emplace(pass.Name, pass.RecordMs);
+                if (!inserted)
+                    found->second += (pass.RecordMs - found->second) * 0.1f;
+            }
         }
 
         m_SubmitList.clear();
@@ -1468,6 +1520,8 @@ namespace nri
 
     float RenderGraph::GetEstimatedRecordMs(const Pass& pass) const
     {
+        if (!pass.Name)
+            return DefaultPassRecordMs;
         const auto found = m_PassRecordMs.find(pass.Name);
         return found != m_PassRecordMs.end() ? found->second : DefaultPassRecordMs;
     }
@@ -1799,7 +1853,7 @@ namespace nri
         if (scratch.RegisterFirstTouches)
             RegisterFirstTouches(pass, cmd, scratch);
 
-        if (pass.Swapchain)
+        if (pass.Swapchain && pass.SwapchainFirstUse)
             cmd.transitionSwapchainLayout(pass.Swapchain, pass.SwapchainImage, NRI_TEXTURE_LAYOUT_UNDEFINED, NRI_TEXTURE_LAYOUT_COLOR_ATTACHMENT);
 
         const bool raster = HasFlag(pass.Flags, RGPassFlags::Raster);
@@ -1818,7 +1872,7 @@ namespace nri
                                  std::span<const BufferBarrierDesc>(m_BufferBarriers.data() + pass.FirstPostBufferBarrier, pass.PostBufferBarrierCount));
         }
 
-        if (pass.Swapchain)
+        if (pass.Swapchain && pass.SwapchainLastUse)
             cmd.transitionSwapchainLayout(pass.Swapchain, pass.SwapchainImage, NRI_TEXTURE_LAYOUT_COLOR_ATTACHMENT, NRI_TEXTURE_LAYOUT_PRESENT);
 
         if (HasFlag(pass.Flags, RGPassFlags::Raster) && m_ProfilerHooks.EndGpuStatistics)
@@ -1841,6 +1895,7 @@ namespace nri
     void RenderGraph::BeginRendering(const Pass& pass, CommandBuffer& cmd, RenderDesc& desc)
     {
         desc.renderArea = pass.RenderArea;
+        desc.isSwapchainPass = (pass.Swapchain != nullptr);
         desc.colorAttachments.clear();
         desc.depthAttachment = {};
         desc.hasDepthAttachment = false;
@@ -1902,11 +1957,11 @@ namespace nri
 
     uint32_t RenderGraph::GetScopeId(const char* name)
     {
-        if (!m_ProfilerHooks.RegisterNamedScope)
+        if (!m_ProfilerHooks.RegisterNamedScope || !name)
             return 0;
         auto [found, inserted] = m_ScopeIds.try_emplace(name, 0u);
         if (inserted)
-            found->second = m_ProfilerHooks.RegisterNamedScope(name, m_ProfilerHooks.UserData);
+            found->second = m_ProfilerHooks.RegisterNamedScope(found->first.c_str(), m_ProfilerHooks.UserData);
         return found->second;
     }
 }

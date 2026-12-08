@@ -101,9 +101,8 @@ namespace NRI
     {
         if (slot < m_numDescriptors)
         {
-            auto* entries = static_cast<IRDescriptorTableEntry*>(m_buffer->contents());
-            std::memset(&entries[slot], 0, sizeof(IRDescriptorTableEntry));
-            m_freeSlots.push_back(slot);
+            if (std::find(m_freeSlots.begin(), m_freeSlots.end(), slot) == m_freeSlots.end())
+                m_freeSlots.push_back(slot);
         }
     }
 
@@ -118,7 +117,9 @@ namespace NRI
         MTL::Texture* view = texMtl.getIRDescriptorView(forStorage, forStorage ? 0u : ~0u);
 
         std::lock_guard lock(m_mutex);
-        const uint32_t slot = allocateSlot();
+        uint32_t slot = texMtl.GetDescriptorIndexSlot();
+        if (slot == ~0u)
+            slot = allocateSlot();
         auto* entries = static_cast<IRDescriptorTableEntry*>(m_buffer->contents());
         if (view)
             IRDescriptorTableSetTexture(&entries[slot], view, 0.0f, 0u);
@@ -193,9 +194,20 @@ namespace NRI
         const uint64_t headerAddr = asMtl.getIRHeaderGpuAddress();
 
         std::lock_guard lock(m_mutex);
-        const uint32_t assignedSlot = (slot != ~0u) ? slot : allocateSlot();
-        if (assignedSlot >= m_numDescriptors)
-            throw std::runtime_error("Metal 4: TLAS descriptor slot exceeds heap capacity.");
+        uint32_t assignedSlot = ~0u;
+        if (slot == ~0u)
+        {
+            assignedSlot = allocateSlot();
+        }
+        else
+        {
+            if (slot >= m_numDescriptors)
+                throw std::runtime_error("Metal 4: TLAS descriptor slot exceeds heap capacity.");
+            std::erase(m_freeSlots, slot);
+            if (slot >= m_nextFreeSlot)
+                m_nextFreeSlot = slot + 1;
+            assignedSlot = slot;
+        }
         auto* entries = static_cast<IRDescriptorTableEntry*>(m_buffer->contents());
         IRDescriptorTableSetAccelerationStructure(&entries[assignedSlot], headerAddr);
         return assignedSlot;

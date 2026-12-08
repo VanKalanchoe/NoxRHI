@@ -469,6 +469,23 @@ if(NRI_BUILD_EXAMPLES)
     noxrhi_copy_core_dll(StreamlineNRDDemo)
     noxrhi_copy_streamline_nrd_deps(StreamlineNRDDemo)
 
+    find_package(glfw3 CONFIG QUIET)
+    if(glfw3_FOUND)
+        add_executable(ClearScreenGLFW examples/ClearScreenGLFW/main.cpp)
+        target_link_libraries(ClearScreenGLFW PRIVATE NoxRHI::HPP glfw)
+        noxrhi_copy_core_dll(ClearScreenGLFW)
+        if(WIN32)
+            get_target_property(_glfw_type glfw TYPE)
+            if(_glfw_type STREQUAL "SHARED_LIBRARY")
+                add_custom_command(TARGET ClearScreenGLFW POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        $<TARGET_FILE:glfw>
+                        $<TARGET_FILE_DIR:ClearScreenGLFW>
+                )
+            endif()
+        endif()
+    endif()
+
     if(SDL3_FOUND)
     add_executable(ClearScreen examples/ClearScreen/main.cpp)
     target_link_libraries(ClearScreen PRIVATE NoxRHI::HPP SDL3::SDL3)
@@ -487,7 +504,7 @@ if(NRI_BUILD_EXAMPLES)
         # Cross-API examples: one Slang source each, run with --vk or --dx12 (examples/Common: the shared window / device / frame
         # loop and nox_gpu.slang, the one header that hides what differs between Vulkan and D3D12 shaders).
         function(noxrhi_add_cross_api_example name)
-            add_executable(${name} examples/${name}/main.cpp examples/Common/ExampleApp.h examples/Common/ExampleMath.h)
+            add_executable(${name} examples/${name}/main.cpp examples/Common/ExampleApp.h examples/Common/ExampleMath.h examples/Common/ExampleWindow.h)
             target_link_libraries(${name} PRIVATE NoxRHI::RenderGraph SDL3::SDL3)
             noxrhi_copy_runtime_deps(${name})
             # The example's own shaders, copied by a step that runs on every build and lists the files then (cmake/CopyExampleShaders.cmake):

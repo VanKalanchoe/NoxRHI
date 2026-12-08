@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include <mutex>
 #include "Device.h"
 #include "../Extensions/ShaderCompiler/ShaderCompiler.h"
 #include "../Extensions/Imgui/ImguiExtension.h"
@@ -10,11 +11,13 @@ struct NriTimelineSemaphore_T
 {
     std::shared_ptr<NRI::Device> device;
     std::shared_ptr<NRI::TimelineSemaphore> impl;
+    bool borrowed = false;
 };
 
 struct NriDevice_T
 {
     std::shared_ptr<NRI::Device> impl;
+    std::mutex sparseMutex;
     NriTimelineSemaphore_T borrowedSparseSemaphore{};
 };
 

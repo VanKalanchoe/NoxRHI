@@ -156,10 +156,12 @@ namespace detail
         handle.type = NRI_WINDOW_SYSTEM_METAL;
         handle.hwnd = viewport->PlatformHandleRaw ? viewport->PlatformHandleRaw : viewport->PlatformHandle;
 #endif
+        const float scaleX = viewport->DpiScale > 0.0f ? viewport->DpiScale : 1.0f;
+        const float scaleY = scaleX;
         const uint64_t vpHandle = bd->imgui.createViewport(NriImguiViewportDesc{
             .window = handle,
-            .width = static_cast<uint32_t>(std::max(1.0f, viewport->Size.x)),
-            .height = static_cast<uint32_t>(std::max(1.0f, viewport->Size.y)),
+            .width = static_cast<uint32_t>(std::max(1.0f, viewport->Size.x * scaleX)),
+            .height = static_cast<uint32_t>(std::max(1.0f, viewport->Size.y * scaleY)),
             .vsync = false
         });
         viewport->RendererUserData = reinterpret_cast<void*>(static_cast<uintptr_t>(vpHandle));
@@ -179,7 +181,12 @@ namespace detail
         auto* bd = getImGuiNoxRHIData();
         const uint64_t vpHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(viewport->RendererUserData));
         if (bd && vpHandle != 0)
-            bd->imgui.resizeViewport(vpHandle, static_cast<uint32_t>(std::max(0.0f, size.x)), static_cast<uint32_t>(std::max(0.0f, size.y)));
+        {
+            const float scale = viewport->DpiScale > 0.0f ? viewport->DpiScale : 1.0f;
+            bd->imgui.resizeViewport(vpHandle,
+                                     static_cast<uint32_t>(std::max(0.0f, size.x * scale)),
+                                     static_cast<uint32_t>(std::max(0.0f, size.y * scale)));
+        }
     }
 
     inline void rendererRenderWindow(ImGuiViewport* viewport, void*)

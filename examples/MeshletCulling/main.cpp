@@ -69,16 +69,21 @@ namespace
                 const float x = std::sin(theta) * std::cos(phi), y = std::cos(theta), z = std::sin(theta) * std::sin(phi);
                 mesh.vertices.push_back({ { x, y, z, 1 }, { x, y, z, 0 } });
             }
-        for (uint32_t r = 0; r < rings; ++r)
-            for (uint32_t s = 0; s < segments; ++s)
-            {
-                const uint32_t a = r * (segments + 1) + s, b = a + segments + 1;
-                // counter-clockwise seen from outside
-                if (r != 0)
-                    mesh.indices.insert(mesh.indices.end(), { a, a + 1, b });
-                if (r != rings - 1)
-                    mesh.indices.insert(mesh.indices.end(), { a + 1, b + 1, b });
-            }
+        // Emit triangles in compact 2D surface patches (6 segments x 4 rings = <=35 verts, <=48 tris) rather than
+        // 360-degree latitude strips so each meshlet gets a tight bounding sphere and an effective back-face normal cone.
+        constexpr uint32_t kPatchRings = 4, kPatchSegs = 6;
+        for (uint32_t r0 = 0; r0 < rings; r0 += kPatchRings)
+            for (uint32_t s0 = 0; s0 < segments; s0 += kPatchSegs)
+                for (uint32_t r = r0; r < std::min(r0 + kPatchRings, rings); ++r)
+                    for (uint32_t s = s0; s < std::min(s0 + kPatchSegs, segments); ++s)
+                    {
+                        const uint32_t a = r * (segments + 1) + s, b = a + segments + 1;
+                        // counter-clockwise seen from outside
+                        if (r != 0)
+                            mesh.indices.insert(mesh.indices.end(), { a, a + 1, b });
+                        if (r != rings - 1)
+                            mesh.indices.insert(mesh.indices.end(), { a + 1, b + 1, b });
+                    }
         return mesh;
     }
 
@@ -194,10 +199,12 @@ public:
         m_Push.vertices = upload(sphere.vertices.data(), sphere.vertices.size() * sizeof(Vertex), m_Vertices);
         m_Push.instances = upload(instances.data(), instances.size() * sizeof(Instance), m_Instances);
 
-        // The drawn-meshlet counter the task shader adds to with an atomic: device-local (STORAGE_STATIC), as the Nox engine's cluster
-        // statistics are. STORAGE is host-visible memory on Vulkan, and task-shader atomics on it lost the device (NRIResource.h).
-        m_Stats = host.CreateBuffer(4, NRI_BUFFER_USAGE_STORAGE_STATIC);
-        m_Push.stats = host.Refs(m_Stats, 4, true).write;
+        // One device-local counter per frame-in-flight so consecutive frames never serialize on the same stats buffer.
+        for (uint32_t i = 0; i < nox::kFramesInFlight; ++i)
+        {
+            m_Stats[i] = host.CreateBuffer(4, NRI_BUFFER_USAGE_STORAGE_STATIC);
+            m_StatsRefs[i] = host.Refs(m_Stats[i], 4, true).write;
+        }
         const uint32_t zero = 0;
         m_Zero = host.CreateBuffer(4, NRI_BUFFER_USAGE_STAGING, &zero);
 
@@ -231,8 +238,10 @@ public:
             std::memcpy(&drawn, m_Readback[frame.frameSlot].map(0, 4), 4);
             m_Readback[frame.frameSlot].unmap();
             const uint32_t total = m_MeshletCount * m_InstanceCount;
+            const uint32_t clampedDrawn = std::min(drawn, total);
+            const double culledPct = total > 0 ? 100.0 * (total - clampedDrawn) / total : 0.0;
             char status[128];
-            std::snprintf(status, sizeof(status), "meshlets drawn: %u / %u (%.0f%% culled)%s", drawn, total, 100.0 * (total - drawn) / total,
+            std::snprintf(status, sizeof(status), "meshlets drawn: %u / %u (%.0f%% culled)%s", drawn, total, culledPct,
                           m_Frozen ? " [culling frozen]" : "");
             host.SetStatus(status);
         }
@@ -243,10 +252,11 @@ public:
         const nox::Float3 eye{ std::sin(orbit) * 22.0f, 9.0f + 5.0f * std::sin(m_AnimTime * 0.23f), std::cos(orbit) * 22.0f };
         const nox::Float3 target{ std::sin(orbit + 0.9f) * 8.0f, 0.0f, std::cos(orbit + 0.9f) * 8.0f };
         const nox::Mat4 viewProj = nox::PerspectiveReverseZ(0.9f, frame.Aspect(), 0.1f) * nox::LookAt(eye, target, { 0, 1, 0 });
-        if (!m_Frozen)
+        if (!m_Frozen || !m_HasCullCamera)
         {
             m_CullViewProj = viewProj;
             m_CullPosition = eye;
+            m_HasCullCamera = true;
         }
         View view{};
         view.viewProj = viewProj;
@@ -261,13 +271,15 @@ public:
         view.triangleByteTotal = m_TriangleByteTotal;
         Push push = m_Push;
         push.view = m_View.Write(frame.frameSlot, view);
+        push.stats = m_StatsRefs[frame.frameSlot];
 
-        const nri::RGBuffer stats = graph.ImportBuffer("Stats", m_Stats);
+        const uint32_t slot = frame.frameSlot;
+        const nri::RGBuffer stats = graph.ImportBuffer("Stats", m_Stats[slot]);
         const nri::RGTexture depth = graph.CreateTexture("Depth", { .Format = NRI_FORMAT_NONE, .Usage = NRI_TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT });
 
         graph.AddPass("ResetStats", nri::RGPassFlags::None,
             [&](nri::RGBuilder& b) { b.Write(stats, nri::RGBufferAccess::CopyDestination); },
-            [this](nri::RGPassContext& ctx) { ctx.Cmd().copyBuffer(m_Zero, m_Stats, nri::BufferCopyRegion{ 0, 0, 4 }); });
+            [this, slot](nri::RGPassContext& ctx) { ctx.Cmd().copyBuffer(m_Zero, m_Stats[slot], nri::BufferCopyRegion{ 0, 0, 4 }); });
 
         const nri::RGBuffer indirect = m_Indirect ? graph.ImportBuffer("IndirectArguments", m_IndirectArguments) : nri::RGBuffer{};
         graph.AddPass("Meshlets", nri::RGPassFlags::Raster,
@@ -275,7 +287,7 @@ public:
                 b.Write(stats);
                 if (m_Indirect)
                     b.Read(indirect, nri::RGBufferAccess::IndirectRead);
-                b.SwapchainTarget(host.swapchain, frame.imageIndex, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_STORE, { 0.08f, 0.09f, 0.12f, 1.0f });
+                b.SwapchainTarget(host.swapchain, frame.imageIndex, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_STORE, { 0.015f, 0.018f, 0.028f, 1.0f });
                 b.DepthTarget(depth, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_DONT_CARE, { 0.0f, 0 });
                 b.SetRenderArea(frame.extent);
             },
@@ -291,13 +303,13 @@ public:
             });
 
         // (the readback buffer is this pass's output: declared, so the render graph keeps the pass -- a pass that only reads is culled)
-        const nri::RGBuffer readback = graph.ImportBuffer("StatsReadback", m_Readback[frame.frameSlot]);
+        const nri::RGBuffer readback = graph.ImportBuffer("StatsReadback", m_Readback[slot]);
         graph.AddPass("ReadStats", nri::RGPassFlags::None,
             [&](nri::RGBuilder& b) {
                 b.Read(stats, nri::RGBufferAccess::CopySource);
                 b.Write(readback, nri::RGBufferAccess::CopyDestination);
             },
-            [this, slot = frame.frameSlot](nri::RGPassContext& ctx) { ctx.Cmd().copyBuffer(m_Stats, m_Readback[slot], nri::BufferCopyRegion{ 0, 0, 4 }); });
+            [this, slot](nri::RGPassContext& ctx) { ctx.Cmd().copyBuffer(m_Stats[slot], m_Readback[slot], nri::BufferCopyRegion{ 0, 0, 4 }); });
     }
 
     int OnArgument(int, char** argv, int index) override
@@ -325,12 +337,19 @@ public:
     {
         m_Pipeline.reset();
         m_View.Reset();
-        for (nri::Buffer* b : { &m_Meshlets, &m_MeshletVertices, &m_MeshletTriangles, &m_Vertices, &m_Instances, &m_Stats, &m_Zero, &m_IndirectArguments, &m_Readback[0], &m_Readback[1] })
+        for (nri::Buffer* b : { &m_Meshlets, &m_MeshletVertices, &m_MeshletTriangles, &m_Vertices, &m_Instances, &m_Zero, &m_IndirectArguments })
             b->reset();
+        for (uint32_t i = 0; i < nox::kFramesInFlight; ++i)
+        {
+            m_Stats[i].reset();
+            m_Readback[i].reset();
+        }
     }
 
 private:
-    nri::Buffer m_Meshlets, m_MeshletVertices, m_MeshletTriangles, m_Vertices, m_Instances, m_Stats, m_Zero, m_IndirectArguments;
+    nri::Buffer m_Meshlets, m_MeshletVertices, m_MeshletTriangles, m_Vertices, m_Instances, m_Zero, m_IndirectArguments;
+    nri::Buffer m_Stats[nox::kFramesInFlight];
+    uint64_t m_StatsRefs[nox::kFramesInFlight]{};
     nri::Buffer m_Readback[nox::kFramesInFlight];
     nox::FrameConstants<View> m_View;
     nri::Pipeline m_Pipeline;
@@ -339,7 +358,7 @@ private:
     nox::Mat4 m_CullViewProj;
     nox::Float3 m_CullPosition;
     float m_AnimTime = 0.0f;
-    bool m_Frozen = false, m_Paused = false;
+    bool m_Frozen = false, m_Paused = false, m_HasCullCamera = false;
     bool m_NoCull = false, m_Indirect = false;
     uint32_t m_VertexTotal = 0, m_MeshletVertexTotal = 0, m_TriangleByteTotal = 0, m_GroupCount = 0;
 };

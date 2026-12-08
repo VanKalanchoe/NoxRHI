@@ -109,8 +109,8 @@ void rayGenMain()
     // Hit group = the instance's record offset (0 opaque, 1 cut-out) + 0 x geometry; miss shader 0 (the sky).
     TraceRay(LoadTlas(pc.tlas), RAY_FLAG_NONE, 0xFF, 0, 0, kMissSky, ray, payload);
 
-    const float3 color = payload.color / (1.0 + payload.color); // (simple tonemap; the sRGB swapchain encodes it)
-    RWTex2D(pc.outputSlot)[pixel] = float4(color, 1.0);
+    // Write linear HDR radiance directly; present.slang tonemaps onto the sRGB swapchain.
+    RWTex2D(pc.outputSlot)[pixel] = float4(payload.color, 1.0);
 }
 
 [shader("miss")]

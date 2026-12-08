@@ -129,10 +129,10 @@ if not exist "%VCPKG_ROOT%\vcpkg.exe" (
 if not exist "%TEMP%\vcpkg-cache" mkdir "%TEMP%\vcpkg-cache"
 set "VCPKG_BINARY_SOURCES=clear;files,%TEMP%\vcpkg-cache,readwrite"
 
-echo Ensuring SDL3 and stb ^(x64-windows^) are installed via vcpkg...
-"%VCPKG_ROOT%\vcpkg.exe" install sdl3 stb --triplet=x64-windows
+echo Ensuring SDL3, GLFW3, and stb ^(x64-windows^) are installed via vcpkg...
+"%VCPKG_ROOT%\vcpkg.exe" install sdl3 glfw3 stb --triplet=x64-windows
 if errorlevel 1 (
-    echo ERROR: Failed to install sdl3/stb via vcpkg.
+    echo ERROR: Failed to install sdl3/glfw3/stb via vcpkg.
     goto :fail
 )
 

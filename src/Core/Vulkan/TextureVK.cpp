@@ -124,7 +124,7 @@ namespace NRI
         m_format = format;
         
         const bool is3D = desc.depth > 1;
-        const uint32_t effectiveLayers = is3D ? 1u : std::max(1u, desc.arrayLayers);
+        const uint32_t effectiveLayers = resolveTextureArrayLayers(desc);
         const uint32_t effectiveDepth = is3D ? desc.depth : 1u;
 
         vk::ImageCreateFlags createFlags{};
@@ -246,8 +246,11 @@ namespace NRI
                     .commandBufferCount = 1,
                     .pCommandBuffers = &*tempCmd
                 };
-                m_deviceVK.getQueue().submit(submitInfo);
-                m_deviceVK.getQueue().waitIdle();
+                {
+                    std::lock_guard queueLock(m_deviceVK.getQueueMutex(QueueType::Graphics));
+                    m_deviceVK.getQueue().submit(submitInfo);
+                    m_deviceVK.getQueue().waitIdle();
+                }
             }
     }
 
@@ -266,7 +269,7 @@ namespace NRI
 
     void TextureVK::recordUpload(CommandBuffer& cmdBuffer, Buffer& stagingBuffer, uint64_t stagingOffset, const std::vector<size_t>& mipOffsets)
     {
-        vk::raii::CommandBuffer& cb = static_cast<CommandBufferVK&>(cmdBuffer).getNativeBuffer(0);
+        vk::raii::CommandBuffer& cb = static_cast<CommandBufferVK&>(cmdBuffer).getActiveNativeBuffer();
         const vk::raii::Buffer& source = static_cast<BufferVK&>(stagingBuffer).getNativeBuffer();
 
         recordInitialLayout(cmdBuffer);
@@ -274,7 +277,7 @@ namespace NRI
         std::vector<vk::BufferImageCopy> regions;
         regions.reserve(mipOffsets.size());
         const bool is3D = m_desc.depth > 1;
-        const uint32_t layerCount = is3D ? 1u : std::max(1u, m_desc.arrayLayers);
+        const uint32_t layerCount = resolveTextureArrayLayers(m_desc);
         for (uint32_t mip = 0; mip < mipOffsets.size(); ++mip)
         {
             regions.push_back(vk::BufferImageCopy{
@@ -290,7 +293,7 @@ namespace NRI
 
     void TextureVK::recordInitialLayout(CommandBuffer& cmdBuffer)
     {
-        vk::raii::CommandBuffer& cb = static_cast<CommandBufferVK&>(cmdBuffer).getNativeBuffer(0);
+        vk::raii::CommandBuffer& cb = static_cast<CommandBufferVK&>(cmdBuffer).getActiveNativeBuffer();
 
         // Out of the initial layout, into the one every later use reads in (VK_KHR_unified_image_layouts).
         const vk::ImageMemoryBarrier2 toGeneral{
@@ -304,7 +307,7 @@ namespace NRI
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = *m_imageResource.image,
             .subresourceRange = { .aspectMask = vk::ImageAspectFlagBits::eColor, .baseMipLevel = 0, .levelCount = m_desc.mipLevels,
-                                  .baseArrayLayer = 0, .layerCount = m_desc.depth > 1 ? 1u : std::max(1u, m_desc.arrayLayers) }
+                                  .baseArrayLayer = 0, .layerCount = resolveTextureArrayLayers(m_desc) }
         };
         cb.pipelineBarrier2(vk::DependencyInfo{ .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toGeneral });
     }
@@ -313,7 +316,7 @@ namespace NRI
     {
         if (regions.empty())
             return;
-        vk::raii::CommandBuffer& cb = static_cast<CommandBufferVK&>(cmdBuffer).getNativeBuffer(0);
+        vk::raii::CommandBuffer& cb = static_cast<CommandBufferVK&>(cmdBuffer).getActiveNativeBuffer();
         const vk::raii::Buffer& source = static_cast<BufferVK&>(stagingBuffer).getNativeBuffer();
 
         uint32_t blockBytes = 4, blockSize = 1;
@@ -338,7 +341,7 @@ namespace NRI
         auto* cmdBufferVK = dynamic_cast<CommandBufferVK*>(&cmdBuffer);
         auto* stagingBufferVK = dynamic_cast<BufferVK*>(&stagingBuffer);
 
-        vk::raii::CommandBuffer& cb = cmdBufferVK->getNativeBuffer(0);
+        vk::raii::CommandBuffer& cb = cmdBufferVK->getActiveNativeBuffer();
         vk::raii::Buffer& nativeBuffer = stagingBufferVK->getNativeBuffer();
         
         std::vector<vk::BufferImageCopy> copyRegions;

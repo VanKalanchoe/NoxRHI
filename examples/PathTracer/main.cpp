@@ -124,7 +124,9 @@ public:
         }
         if (!std::strcmp(argv[index], "--dlss-rr"))
         {
+#ifndef __APPLE__
             m_StreamlineWanted = true;
+#endif
             m_Mode = kDlssRR;
             return 1;
         }
@@ -142,7 +144,9 @@ public:
                    : !std::strcmp(mode, "nrd") ? kNrd
                    : (!std::strcmp(mode, "dlss-rr") || !std::strcmp(mode, "metalfx")) ? kDlssRR
                    : kReference;
+#ifndef __APPLE__
             m_StreamlineWanted |= !std::strcmp(mode, "dlss-rr");
+#endif
             return 2;
         }
         if (!std::strcmp(argv[index], "--guide"))
@@ -152,7 +156,8 @@ public:
         }
         if (!std::strcmp(argv[index], "--exposure"))
         {
-            m_Exposure = float(std::atof(argv[index + 1]));
+            const float v = float(std::atof(argv[index + 1]));
+            m_Exposure = std::isfinite(v) ? std::clamp(v, 0.05f, 64.0f) : 1.0f;
             return 2;
         }
         return 0;
@@ -166,6 +171,8 @@ public:
 
     void Init(nox::Host& host) override
     {
+        m_Host = &host;
+        m_IsMetal = host.IsMetal();
         CreateScene(host);
 
         // NRD: the library (NoxRHI's denoiser extension) and its shader header for the packing functions (NRD.hlsli, NRDConfig.hlsli).
@@ -204,9 +211,12 @@ public:
 
     void Render(nox::Host& host, nri::RenderGraph& graph, const nox::FrameInfo& frame) override
     {
-        ReportSlowFrame();
         if (frame.extent.width != m_Width || frame.extent.height != m_Height)
+        {
             CreateTargets(host, frame.extent.width, frame.extent.height);
+            m_LastRender = {};
+        }
+        ReportSlowFrame(frame.frameNumber);
 
         // Camera: an orbit around the scene (Space pauses it).
         if (!m_Paused)
@@ -225,10 +235,14 @@ public:
             m_PrevProj = proj;
             m_PrevViewProj = viewProj;
         }
-        m_Accumulated = cameraMoved || m_FirstFrame ? 0 : m_Accumulated + 1;
+        const uint32_t mode = EffectiveMode();
+        if (mode == kReference)
+            m_Accumulated = (cameraMoved || m_FirstFrame || m_ResetAccumulation) ? 0 : m_Accumulated + 1;
+        else
+            m_Accumulated = 0;
+        m_ResetAccumulation = false;
         const nox::Float3 forward = nox::Normalize(target - eye), right = nox::Normalize(nox::Cross(forward, worldUp)), up = nox::Cross(right, forward);
 
-        const uint32_t mode = EffectiveMode();
         Frame data{};
         data.worldToView = view;
         data.viewToClip = proj;
@@ -243,9 +257,16 @@ public:
         data.hitDistanceParams = { kHitDistanceA, kHitDistanceB, kHitDistanceC, 0 };
         if (mode == kReference)
         {
-            // (the reference accumulates jittered samples: anti-aliased; the denoised modes trace pixel centres, as their guides are)
+            // Reference accumulates un-wrapped Halton jitter for progressive anti-aliasing.
             data.jitter[0] = Halton(m_FrameIndex + 1, 2) - 0.5f;
             data.jitter[1] = Halton(m_FrameIndex + 1, 3) - 0.5f;
+        }
+        else if (mode == kDlssRR)
+        {
+            // 16-phase Halton jitter for DLSS-RR / MetalFX 4 Temporal Denoised anti-aliasing (motion vectors cancel jitter).
+            const uint32_t phase = (m_FrameIndex % 16u) + 1u;
+            data.jitter[0] = Halton(phase, 2) - 0.5f;
+            data.jitter[1] = Halton(phase, 3) - 0.5f;
         }
         data.width = m_Width;
         data.height = m_Height;
@@ -257,7 +278,9 @@ public:
         data.objectCount = m_ObjectCount;
         data.storage = m_StorageTargets;
         data.sampled = m_SampledTargets;
-        const Push push{ m_Frame.Write(frame.frameSlot, data), m_ObjectsRef, m_VerticesRef, m_TlasRef, m_AccumulationRef };
+        const uint64_t frameRef = m_Frame.Write(frame.frameSlot, data);
+        const Push tracePush{ frameRef, m_ObjectsRef, m_VerticesRef, m_TlasRef, m_AccumulationRefs.write };
+        const Push compositePush{ frameRef, m_ObjectsRef, m_VerticesRef, m_TlasRef, m_AccumulationRefs.read };
 
         // --- the frame's passes ---
         auto import = [&](const char* name, nri::Texture& texture) { return graph.ImportTexture(name, texture); };
@@ -269,18 +292,43 @@ public:
         const nri::RGTexture nrdDiffuse = import("NrdDiffuse", m_NrdDiffuse), nrdSpecular = import("NrdSpecular", m_NrdSpecular);
         const nri::RGTexture rrOutput = import("RROutput", m_RROutput), display = import("Display", m_Display);
         const nri::RGBuffer accumulation = graph.ImportBuffer("Accumulation", m_Accumulation);
-        const nri::RGTexture written[] = { viewZ, motion, normalRoughness, diffuse, specular, color, depth, diffuseAlbedo, specularAlbedo, rrNormalRoughness, specularHitDistance };
+        const bool needGuides = (m_Guide != 0);
+        const bool needNrd = (mode == kNrd) || needGuides;
+        const bool needRR = (mode == kDlssRR) || needGuides;
+        const bool needViewZ = needNrd;
+        const bool needColor = (mode == kNoisy) || (mode == kNrd) || (mode == kDlssRR);
 
         const uint32_t groupsX = (m_Width + 7) / 8, groupsY = (m_Height + 7) / 8;
         graph.AddPass("PathTrace", nri::RGPassFlags::None,
             [&](nri::RGBuilder& b) {
-                for (const nri::RGTexture& t : written)
-                    b.Write(t, nri::RGTextureAccess::StorageWrite);
-                b.Write(accumulation, nri::RGBufferAccess::Write);
+                if (needViewZ)
+                    b.Write(viewZ, nri::RGTextureAccess::StorageWrite);
+                if (needColor)
+                    b.Write(color, nri::RGTextureAccess::StorageWrite);
+                if (needNrd || needRR)
+                {
+                    b.Write(motion, nri::RGTextureAccess::StorageWrite);
+                    b.Write(diffuseAlbedo, nri::RGTextureAccess::StorageWrite);
+                    b.Write(specularAlbedo, nri::RGTextureAccess::StorageWrite);
+                }
+                if (needNrd)
+                {
+                    b.Write(normalRoughness, nri::RGTextureAccess::StorageWrite);
+                    b.Write(diffuse, nri::RGTextureAccess::StorageWrite);
+                    b.Write(specular, nri::RGTextureAccess::StorageWrite);
+                }
+                if (needRR)
+                {
+                    b.Write(depth, nri::RGTextureAccess::StorageWrite);
+                    b.Write(rrNormalRoughness, nri::RGTextureAccess::StorageWrite);
+                    b.Write(specularHitDistance, nri::RGTextureAccess::StorageWrite);
+                }
+                if (mode == kReference)
+                    b.Write(accumulation, nri::RGBufferAccess::Write);
             },
-            [this, push, groupsX, groupsY](nri::RGPassContext& ctx) {
+            [this, tracePush, groupsX, groupsY](nri::RGPassContext& ctx) {
                 ctx.Cmd().bindPipeline(NRI_PIPELINE_BIND_POINT_COMPUTE, m_PathTrace);
-                ctx.Cmd().pushData(&push, sizeof(push));
+                ctx.Cmd().pushData(&tracePush, sizeof(tracePush));
                 ctx.Cmd().dispatch(groupsX, groupsY, 1);
             });
 
@@ -339,6 +387,8 @@ public:
             Copy(rr.view, view);
             Copy(rr.prevNonJitteredProj, m_PrevProj);
             Copy(rr.prevView, m_PrevView);
+            rr.jitterOffset[0] = data.jitter[0];
+            rr.jitterOffset[1] = data.jitter[1];
             rr.motionVectorScale[0] = rr.motionVectorScale[1] = 1.0f; // (uv units, prevUv = uv + mv)
             rr.cameraPos[0] = eye.x; rr.cameraPos[1] = eye.y; rr.cameraPos[2] = eye.z;
             rr.cameraUp[0] = up.x; rr.cameraUp[1] = up.y; rr.cameraUp[2] = up.z;
@@ -348,7 +398,7 @@ public:
             rr.cameraFovRad = fovY;
             rr.reset = m_ResetRR;
             m_ResetRR = false;
-            rr.mode = NRI_UPSCALER_MODE_DLAA;     // (render size = output size; no jitter: the guides are pixel centres)
+            rr.mode = NRI_UPSCALER_MODE_DLAA;
             graph.AddPass(m_UsingMetalFX ? "MetalFX-Denoised" : "DLSS-RR", m_DenoiserPassFlags,
                 [&](nri::RGBuilder& b) {
                     for (const nri::RGTexture& t : { color, depth, motion, diffuseAlbedo, specularAlbedo, rrNormalRoughness, specularHitDistance })
@@ -363,21 +413,49 @@ public:
 
         graph.AddPass("Composite", nri::RGPassFlags::None,
             [&](nri::RGBuilder& b) {
-                for (const nri::RGTexture& t : written)
-                    b.Read(t, nri::RGTextureAccess::Sampled);
-                if (mode == kNrd)
+                if (m_Guide == 0)
                 {
-                    b.Read(nrdDiffuse, nri::RGTextureAccess::Sampled);
-                    b.Read(nrdSpecular, nri::RGTextureAccess::Sampled);
+                    if (mode == kReference)
+                    {
+                        b.Read(accumulation, nri::RGBufferAccess::Read);
+                    }
+                    else if (mode == kNrd)
+                    {
+                        b.Read(viewZ, nri::RGTextureAccess::Sampled);
+                        b.Read(color, nri::RGTextureAccess::Sampled);
+                        b.Read(diffuseAlbedo, nri::RGTextureAccess::Sampled);
+                        b.Read(specularAlbedo, nri::RGTextureAccess::Sampled);
+                        b.Read(nrdDiffuse, nri::RGTextureAccess::Sampled);
+                        b.Read(nrdSpecular, nri::RGTextureAccess::Sampled);
+                    }
+                    else if (mode == kDlssRR)
+                    {
+                        b.Read(rrOutput, nri::RGTextureAccess::Sampled);
+                    }
+                    else
+                    {
+                        b.Read(color, nri::RGTextureAccess::Sampled);
+                    }
                 }
-                if (mode == kDlssRR)
-                    b.Read(rrOutput, nri::RGTextureAccess::Sampled);
-                b.Write(accumulation, nri::RGBufferAccess::Write); // (read through RWBufferRef -- a UAV on D3D12, so its state stays UAV)
+                else
+                {
+                    switch (m_Guide)
+                    {
+                    case 1:
+                    case 2: b.Read(rrNormalRoughness, nri::RGTextureAccess::Sampled); break;
+                    case 3: b.Read(viewZ, nri::RGTextureAccess::Sampled); break;
+                    case 4: b.Read(motion, nri::RGTextureAccess::Sampled); break;
+                    case 5: b.Read(diffuseAlbedo, nri::RGTextureAccess::Sampled); break;
+                    case 6: b.Read(specularAlbedo, nri::RGTextureAccess::Sampled); break;
+                    case 7: b.Read(specularHitDistance, nri::RGTextureAccess::Sampled); break;
+                    default: b.Read(depth, nri::RGTextureAccess::Sampled); break;
+                    }
+                }
                 b.Write(display, nri::RGTextureAccess::StorageWrite);
             },
-            [this, push, groupsX, groupsY](nri::RGPassContext& ctx) {
+            [this, compositePush, groupsX, groupsY](nri::RGPassContext& ctx) {
                 ctx.Cmd().bindPipeline(NRI_PIPELINE_BIND_POINT_COMPUTE, m_Composite);
-                ctx.Cmd().pushData(&push, sizeof(push));
+                ctx.Cmd().pushData(&compositePush, sizeof(compositePush));
                 ctx.Cmd().dispatch(groupsX, groupsY, 1);
             });
 
@@ -422,7 +500,7 @@ public:
         if (key >= SDLK_1 && key <= SDLK_4)
         {
             m_Mode = uint32_t(key - SDLK_1);
-            m_ResetNrd = m_ResetRR = true;
+            m_ResetNrd = m_ResetRR = m_ResetAccumulation = true;
             m_FramesSinceSwitch = 0;
             m_Guide = 0;
             PrintMode();
@@ -435,9 +513,9 @@ public:
         else if (key == SDLK_SPACE)
             m_Paused = !m_Paused;
         else if (key == SDLK_EQUALS || key == SDLK_KP_PLUS)
-            m_Exposure *= 1.25f;
+            m_Exposure = std::min(m_Exposure * 1.25f, 64.0f);
         else if (key == SDLK_MINUS || key == SDLK_KP_MINUS)
-            m_Exposure /= 1.25f;
+            m_Exposure = std::max(m_Exposure / 1.25f, 0.05f);
     }
 
     void Shutdown(nox::Host&) override
@@ -449,7 +527,7 @@ public:
         m_Composite.reset();
         m_Present.reset();
         m_Frame.Reset();
-        for (nri::Buffer* b : { &m_Vertices, &m_Indices, &m_Objects, &m_BlasStorage, &m_BlasScratch, &m_TlasStorage, &m_TlasScratch, &m_Instances })
+        for (nri::Buffer* b : { &m_Vertices, &m_Indices, &m_Objects, &m_BlasStorage, &m_TlasStorage, &m_Instances })
             b->reset();
         m_Blas.reset();
         m_Tlas.reset();
@@ -478,20 +556,25 @@ private:
         if (m_Mode == kNrd && !(m_NrdAvailable && m_NrdShaders))
             std::printf("[PathTracer]   NRD is not available in this build (vendors/NRD): showing the noisy image\n");
         if (m_Mode == kDlssRR && !m_Upscaler)
-            std::printf("[PathTracer]   DLSS-RR is not available (%s): showing the noisy image\n",
-                        m_StreamlineWanted ? "Streamline did not load DLSS-RR, or the GPU cannot run it" : "start with --dlss-rr");
+        {
+            if (m_IsMetal)
+                std::printf("[PathTracer]   MetalFX 4 Denoised is not supported on this GPU: showing the noisy image\n");
+            else
+                std::printf("[PathTracer]   DLSS-RR is not available (%s): showing the noisy image\n",
+                            m_StreamlineWanted ? "Streamline did not load DLSS-RR, or the GPU cannot run it" : "start with --dlss-rr");
+        }
     }
 
     // A frame that took over 150 ms (CPU, from one Render to the next -- it includes waiting for the GPU) is reported with the mode and
     // how many frames after the last mode switch it came: to tell a one-off cost of a switch (pipelines or resources created on first use)
     // from a steady one.
-    void ReportSlowFrame()
+    void ReportSlowFrame(uint64_t frameNumber)
     {
         const auto now = std::chrono::steady_clock::now();
-        if (m_LastRender.time_since_epoch().count() != 0)
+        if (frameNumber > 0 && m_LastRender.time_since_epoch().count() != 0)
         {
             const double ms = std::chrono::duration<double, std::milli>(now - m_LastRender).count();
-            if (ms > 150.0)
+            if (ms > 150.0 && ms < 5000.0)
                 std::printf("[PathTracer] slow frame: %.0f ms (mode %s, %u frames after the last switch)\n", ms, ModeName(EffectiveMode()), m_FramesSinceSwitch);
         }
         m_LastRender = now;
@@ -561,7 +644,7 @@ private:
         if (blasSizes.accelerationStructureSize == 0)
             throw std::runtime_error("this device has no ray tracing");
         m_Blas = CreateAccelerationStructure(host, NRI_ACCELERATION_STRUCTURE_BOTTOM_LEVEL, blasSizes.accelerationStructureSize, m_BlasStorage);
-        m_BlasScratch = host.device.createBuffer({ .size = blasSizes.buildScratchSize, .usage = NRI_BUFFER_USAGE_ACCELERATION_STRUCTURE_SCRATCH });
+        nri::Buffer blasScratch = host.device.createBuffer({ .size = blasSizes.buildScratchSize, .usage = NRI_BUFFER_USAGE_ACCELERATION_STRUCTURE_SCRATCH });
 
         NriAccelerationStructureBuildDesc tlasBuild{};
         tlasBuild.type = NRI_ACCELERATION_STRUCTURE_TOP_LEVEL;
@@ -569,7 +652,7 @@ private:
         tlasBuild.instances = { 0, kMaxObjects };
         const NriAccelerationStructureBuildSizes tlasSizes = nriGetAccelerationStructureBuildSizes(host.device.handle(), &tlasBuild);
         m_Tlas = CreateAccelerationStructure(host, NRI_ACCELERATION_STRUCTURE_TOP_LEVEL, tlasSizes.accelerationStructureSize, m_TlasStorage);
-        m_TlasScratch = host.device.createBuffer({ .size = tlasSizes.buildScratchSize, .usage = NRI_BUFFER_USAGE_ACCELERATION_STRUCTURE_SCRATCH });
+        nri::Buffer tlasScratch = host.device.createBuffer({ .size = tlasSizes.buildScratchSize, .usage = NRI_BUFFER_USAGE_ACCELERATION_STRUCTURE_SCRATCH });
         m_Instances = host.device.createBuffer({ .size = sizeof(NriAccelerationStructureInstance) * kMaxObjects, .usage = NRI_BUFFER_USAGE_ACCELERATION_STRUCTURE_INSTANCE });
         std::vector<NriAccelerationStructureInstance> instances(objects.size());
         for (size_t i = 0; i < objects.size(); ++i)
@@ -589,17 +672,18 @@ private:
             const nri::ResourceState buildInput{ NRI_ACCESS_ACCELERATION_STRUCTURE_READ, NRI_STAGE_ACCELERATION_STRUCTURE_BUILD };
             const nri::ResourceState scratch{ NRI_ACCESS_ACCELERATION_STRUCTURE_READ | NRI_ACCESS_ACCELERATION_STRUCTURE_WRITE, NRI_STAGE_ACCELERATION_STRUCTURE_BUILD };
             const nri::BufferBarrierDesc before[] = { { m_Vertices.handle(), shaderRead, buildInput }, { m_Indices.handle(), shaderRead, buildInput },
-                                                      { m_BlasScratch.handle(), {}, scratch }, { m_TlasScratch.handle(), {}, scratch } };
+                                                      { blasScratch.handle(), {}, scratch }, { tlasScratch.handle(), {}, scratch } };
             cmd.resourceBarriers({}, before);
-            nriCmdBuildAccelerationStructure(cmd.handle(), &blasBuild, m_BlasScratch.getDeviceAddress(), m_Blas.handle());
+            nriCmdBuildAccelerationStructure(cmd.handle(), &blasBuild, blasScratch.getDeviceAddress(), m_Blas.handle());
             nriCmdAccelerationStructureBarrier(cmd.handle(), NRI_AS_BARRIER_BUILD_TO_BUILD);
             NriAccelerationStructureBuildDesc build = tlasBuild;
             build.instances = { m_Instances.getDeviceAddress(), uint32_t(objects.size()) };
-            nriCmdBuildAccelerationStructure(cmd.handle(), &build, m_TlasScratch.getDeviceAddress(), m_Tlas.handle());
+            nriCmdBuildAccelerationStructure(cmd.handle(), &build, tlasScratch.getDeviceAddress(), m_Tlas.handle());
             nriCmdAccelerationStructureBarrier(cmd.handle(), NRI_AS_BARRIER_BUILD_TO_SHADER_READ);
             const nri::BufferBarrierDesc after[] = { { m_Vertices.handle(), buildInput, shaderRead }, { m_Indices.handle(), buildInput, shaderRead } };
             cmd.resourceBarriers({}, after);
         });
+        // Scratch buffers are released now that the static BLAS and TLAS have finished building.
         m_TlasRef = host.TlasRef(m_Tlas); // (D3D12: the descriptor is created after the build)
     }
 
@@ -644,7 +728,8 @@ private:
 
         const uint64_t accumulationBytes = uint64_t(width) * height * 16;
         m_Accumulation = host.CreateBuffer(accumulationBytes, NRI_BUFFER_USAGE_STORAGE_STATIC);
-        m_AccumulationRef = host.Refs(m_Accumulation, accumulationBytes, true).write;
+        m_AccumulationRefs = host.Refs(m_Accumulation, accumulationBytes, true);
+        m_HasAccumulationRefs = true;
         m_Accumulated = 0;
         m_FirstFrame = true;
 
@@ -661,26 +746,34 @@ private:
 
     void DestroyTargets()
     {
-        // Descriptors first: a storage registration is never freed by the texture, and on D3D12 the sampled one is not either (Vulkan's
-        // texture frees its sampled slot itself; unregistering it here first is harmless there -- the free list ignores a slot twice).
+        // Descriptors first: a storage registration is never freed by the texture, and on D3D12/Metal buffer refs must be unregistered too.
         if (m_Heap)
             for (uint32_t slot : m_Slots)
                 m_Heap->unregisterTexture(slot);
         m_Slots.clear();
+        if (m_Host && m_HasAccumulationRefs)
+        {
+            m_Host->FreeRefs(m_AccumulationRefs, true);
+            m_HasAccumulationRefs = false;
+            m_AccumulationRefs = {};
+        }
         for (nri::Texture* t : { &m_ViewZ, &m_Motion, &m_NormalRoughness, &m_Diffuse, &m_Specular, &m_Color, &m_Depth, &m_DiffuseAlbedo,
                                  &m_SpecularAlbedo, &m_RRNormalRoughness, &m_SpecularHitDistance, &m_NrdDiffuse, &m_NrdSpecular, &m_RROutput, &m_Display })
             t->reset();
         m_Accumulation.reset();
     }
 
-    nri::Buffer m_Vertices, m_Indices, m_Objects, m_BlasStorage, m_BlasScratch, m_TlasStorage, m_TlasScratch, m_Instances, m_Accumulation;
+    nri::Buffer m_Vertices, m_Indices, m_Objects, m_BlasStorage, m_TlasStorage, m_Instances, m_Accumulation;
     nri::AccelerationStructure m_Blas, m_Tlas;
-    uint64_t m_VerticesRef = 0, m_ObjectsRef = 0, m_TlasRef = 0, m_AccumulationRef = 0;
+    uint64_t m_VerticesRef = 0, m_ObjectsRef = 0, m_TlasRef = 0;
+    nox::BufferRefs m_AccumulationRefs{};
+    bool m_HasAccumulationRefs = false;
     uint32_t m_ObjectCount = 0;
     nri::Texture m_ViewZ, m_Motion, m_NormalRoughness, m_Diffuse, m_Specular, m_Color, m_Depth, m_DiffuseAlbedo, m_SpecularAlbedo,
         m_RRNormalRoughness, m_SpecularHitDistance, m_NrdDiffuse, m_NrdSpecular, m_RROutput, m_Display;
     std::vector<uint32_t> m_Slots; // (registered storage and sampled slots, unregistered by DestroyTargets)
     nri::DescriptorHeap* m_Heap = nullptr;
+    nox::Host* m_Host = nullptr;
     Targets m_StorageTargets{}, m_SampledTargets{};
     uint32_t m_Width = 0, m_Height = 0;
     nox::FrameConstants<Frame> m_Frame;
@@ -691,8 +784,8 @@ private:
     // showed NRD's output changing and the final image not). --share-command-buffer turns it off, to compare.
     nri::RGPassFlags m_DenoiserPassFlags = nri::RGPassFlags::OwnCommandBuffer;
     nri::Upscaler m_Upscaler;
-    bool m_StreamlineWanted = false, m_UsingMetalFX = false, m_NrdAvailable = false, m_NrdShaders = false, m_NrdFailed = false, m_RRFailed = false;
-    bool m_ResetNrd = true, m_ResetRR = true, m_Paused = false, m_FirstFrame = true;
+    bool m_StreamlineWanted = false, m_UsingMetalFX = false, m_IsMetal = false, m_NrdAvailable = false, m_NrdShaders = false, m_NrdFailed = false, m_RRFailed = false;
+    bool m_ResetNrd = true, m_ResetRR = true, m_ResetAccumulation = true, m_Paused = false, m_FirstFrame = true;
     uint32_t m_Mode = kReference, m_Guide = 0, m_FrameIndex = 0, m_Accumulated = 0;
     float m_AnimTime = 0.0f, m_Exposure = 1.0f;
     std::chrono::steady_clock::time_point m_LastRender{};

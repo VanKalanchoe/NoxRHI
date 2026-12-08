@@ -115,7 +115,11 @@ float4 psScene(VertexOut input, uniform Push pc) : SV_Target
     uint seed = (uint(input.position.x) * 1973u + uint(input.position.y) * 9277u + frame.frameIndex * 26699u) | 1u;
     float ambient = 0.0;
     for (uint i = 0; i < frame.aoRays; ++i)
-        ambient += Occluded(tlas, origin, CosineDirection(n, Random(seed), Random(seed)), 1.2) ? 0.0 : 1.0;
+    {
+        const float u1 = Random(seed);
+        const float u2 = Random(seed);
+        ambient += Occluded(tlas, origin, CosineDirection(n, u1, u2), 1.2) ? 0.0 : 1.0;
+    }
     ambient = frame.aoRays > 0 ? ambient / float(frame.aoRays) : 1.0;
 
     const float3 sunColor = float3(2.6, 2.3, 1.9), skyColor = float3(0.35, 0.45, 0.65);

@@ -163,6 +163,7 @@ namespace
         return NRI_ERROR_INTERNAL;
     }
 
+    std::mutex g_cCallbackMutex;
     NriShaderProgressCallbacks g_cShaderProgress{};
     NRI::ShaderProgress g_cppShaderProgress{};
 
@@ -172,8 +173,15 @@ namespace
     void forwardCLog(NRI::LogLevel level, const char* message, void* userData)
     {
         (void)userData;
-        if (g_cLogCallback)
-            g_cLogCallback(static_cast<NriLogLevel>(level), message, g_cLogUserData);
+        NriLogCallback cb = nullptr;
+        void* ud = nullptr;
+        {
+            std::lock_guard lock(g_cCallbackMutex);
+            cb = g_cLogCallback;
+            ud = g_cLogUserData;
+        }
+        if (cb)
+            cb(static_cast<NriLogLevel>(level), message, ud);
     }
 }
 
@@ -185,8 +193,11 @@ extern "C" {
 
 void NRI_CALL nriSetLogCallback(NriLogCallback callback, void* userData)
 {
-    g_cLogCallback = callback;
-    g_cLogUserData = userData;
+    {
+        std::lock_guard lock(g_cCallbackMutex);
+        g_cLogCallback = callback;
+        g_cLogUserData = userData;
+    }
     NRI::SetLogCallback(callback ? &forwardCLog : nullptr, nullptr);
 }
 
@@ -338,12 +349,22 @@ NriTimelinePoint NRI_CALL nriGetSparseTimelinePoint(NriDevice device)
 {
     if (!device || !device->impl)
         return { nullptr, 0 };
-    const NRI::TimelinePoint pt = device->impl->getSparseTimelinePoint();
-    if (!pt.semaphore)
+    try
+    {
+        const NRI::TimelinePoint pt = device->impl->getSparseTimelinePoint();
+        if (!pt.semaphore)
+            return { nullptr, 0 };
+        std::lock_guard lock(device->sparseMutex);
+        device->borrowedSparseSemaphore.device = device->impl;
+        device->borrowedSparseSemaphore.impl = std::shared_ptr<NRI::TimelineSemaphore>(device->impl, pt.semaphore);
+        device->borrowedSparseSemaphore.borrowed = true;
+        return { &device->borrowedSparseSemaphore, pt.value };
+    }
+    catch (const std::exception& e)
+    {
+        translateException(e);
         return { nullptr, 0 };
-    device->borrowedSparseSemaphore.device = device->impl;
-    device->borrowedSparseSemaphore.impl = std::shared_ptr<NRI::TimelineSemaphore>(device->impl, pt.semaphore);
-    return { &device->borrowedSparseSemaphore, pt.value };
+    }
 }
 
 uint64_t NRI_CALL nriGetTextureBytes(NriDevice device)
@@ -353,20 +374,26 @@ uint64_t NRI_CALL nriGetTextureBytes(NriDevice device)
 
 void NRI_CALL nriBeginFrame(NriDevice device, uint32_t frameNumber)
 {
-    if (device && device->impl)
-        device->impl->beginFrame(frameNumber);
+    if (!device || !device->impl)
+        return;
+    try { device->impl->beginFrame(frameNumber); }
+    catch (const std::exception& e) { translateException(e); }
 }
 
 void NRI_CALL nriWaitIdle(NriDevice device)
 {
-    if (device && device->impl)
-        device->impl->waitIdle();
+    if (!device || !device->impl)
+        return;
+    try { device->impl->waitIdle(); }
+    catch (const std::exception& e) { translateException(e); }
 }
 
 void NRI_CALL nriFinishPipelineBuilds(NriDevice device)
 {
-    if (device && device->impl)
-        device->impl->finishPipelineBuilds();
+    if (!device || !device->impl)
+        return;
+    try { device->impl->finishPipelineBuilds(); }
+    catch (const std::exception& e) { translateException(e); }
 }
 
 void NRI_CALL nriPrecompileShaderModules(NriDevice device, const char* const* sources, uint32_t sourceCount, NriShaderCompiler compiler)
@@ -407,12 +434,22 @@ bool NRI_CALL nriUpdateSparseBuffer(NriDevice device,
 {
     if (!device || !device->impl || !buffer || !buffer->impl)
         return false;
-    std::vector<NRI::SparsePageRange> c(commitCount), r(releaseCount);
-    for (uint32_t i = 0; i < commitCount; ++i)
-        c[i] = { commits[i].firstPage, commits[i].pageCount };
-    for (uint32_t i = 0; i < releaseCount; ++i)
-        r[i] = { releases[i].firstPage, releases[i].pageCount };
-    return device->impl->updateSparseBuffer(*buffer->impl, c, r);
+    if ((commitCount > 0 && !commits) || (releaseCount > 0 && !releases))
+        return false;
+    try
+    {
+        std::vector<NRI::SparsePageRange> c(commitCount), r(releaseCount);
+        for (uint32_t i = 0; i < commitCount; ++i)
+            c[i] = { commits[i].firstPage, commits[i].pageCount };
+        for (uint32_t i = 0; i < releaseCount; ++i)
+            r[i] = { releases[i].firstPage, releases[i].pageCount };
+        return device->impl->updateSparseBuffer(*buffer->impl, c, r);
+    }
+    catch (const std::exception& e)
+    {
+        translateException(e);
+        return false;
+    }
 }
 
 void NRI_CALL nriGetMemoryStats(NriDevice device, NriMemoryHeapStats* outHeaps, uint32_t* inOutCount)
@@ -465,23 +502,43 @@ NriResult NRI_CALL nriSubmitCommandBuffers(NriDevice device,
 {
     if (!device || !device->impl || !swapchain || !swapchain->impl)
         return NRI_ERROR_INVALID_ARGUMENT;
+    if ((cmdBufferCount > 0 && !cmdBuffers) || (timelineWaitCount > 0 && !timelineWaits))
+        return NRI_ERROR_INVALID_ARGUMENT;
     try
     {
-        std::vector<NRI::CommandBuffer*> cmds;
-        cmds.reserve(cmdBufferCount);
+        constexpr uint32_t kInlineMax = 16;
+        std::array<NRI::CommandBuffer*, kInlineMax> cmdStack{};
+        std::vector<NRI::CommandBuffer*> cmdHeap;
+        NRI::CommandBuffer** cmdDst = cmdStack.data();
+        if (cmdBufferCount > kInlineMax)
+        {
+            cmdHeap.resize(cmdBufferCount);
+            cmdDst = cmdHeap.data();
+        }
+        uint32_t cmdCount = 0;
         for (uint32_t i = 0; i < cmdBufferCount; ++i)
         {
             if (cmdBuffers[i] && cmdBuffers[i]->impl)
-                cmds.push_back(cmdBuffers[i]->impl.get());
+                cmdDst[cmdCount++] = cmdBuffers[i]->impl.get();
         }
-        std::vector<NRI::TimelinePoint> waits;
-        waits.reserve(timelineWaitCount);
+
+        std::array<NRI::TimelinePoint, kInlineMax> waitStack{};
+        std::vector<NRI::TimelinePoint> waitHeap;
+        NRI::TimelinePoint* waitDst = waitStack.data();
+        if (timelineWaitCount > kInlineMax)
+        {
+            waitHeap.resize(timelineWaitCount);
+            waitDst = waitHeap.data();
+        }
+        uint32_t waitCount = 0;
         for (uint32_t i = 0; i < timelineWaitCount; ++i)
         {
             if (timelineWaits[i].semaphore && timelineWaits[i].semaphore->impl)
-                waits.push_back({ timelineWaits[i].semaphore->impl.get(), timelineWaits[i].value });
+                waitDst[waitCount++] = { timelineWaits[i].semaphore->impl.get(), timelineWaits[i].value };
         }
-        device->impl->submitCommandBuffers(cmds, *swapchain->impl, frameIndex, imageIndex, waits);
+        device->impl->submitCommandBuffers(std::span<NRI::CommandBuffer* const>(cmdDst, cmdCount),
+                                           *swapchain->impl, frameIndex, imageIndex,
+                                           std::span<const NRI::TimelinePoint>(waitDst, waitCount));
         return NRI_SUCCESS;
     }
     catch (const std::exception& e)
@@ -498,29 +555,59 @@ NriResult NRI_CALL nriSubmit(NriDevice device,
 {
     if (!device || !device->impl)
         return NRI_ERROR_INVALID_ARGUMENT;
+    if ((cmdBufferCount > 0 && !cmdBuffers) || (waitCount > 0 && !waits) || (signalCount > 0 && !signals))
+        return NRI_ERROR_INVALID_ARGUMENT;
     try
     {
-        std::vector<NRI::CommandBuffer*> cmds;
-        cmds.reserve(cmdBufferCount);
+        constexpr uint32_t kInlineMax = 16;
+        std::array<NRI::CommandBuffer*, kInlineMax> cmdStack{};
+        std::vector<NRI::CommandBuffer*> cmdHeap;
+        NRI::CommandBuffer** cmdDst = cmdStack.data();
+        if (cmdBufferCount > kInlineMax)
+        {
+            cmdHeap.resize(cmdBufferCount);
+            cmdDst = cmdHeap.data();
+        }
+        uint32_t cmdCount = 0;
         for (uint32_t i = 0; i < cmdBufferCount; ++i)
         {
             if (cmdBuffers[i] && cmdBuffers[i]->impl)
-                cmds.push_back(cmdBuffers[i]->impl.get());
+                cmdDst[cmdCount++] = cmdBuffers[i]->impl.get();
         }
-        std::vector<NRI::TimelinePoint> cppWaits, cppSignals;
-        cppWaits.reserve(waitCount);
+
+        std::array<NRI::TimelinePoint, kInlineMax> waitStack{};
+        std::vector<NRI::TimelinePoint> waitHeap;
+        NRI::TimelinePoint* waitDst = waitStack.data();
+        if (waitCount > kInlineMax)
+        {
+            waitHeap.resize(waitCount);
+            waitDst = waitHeap.data();
+        }
+        uint32_t wCount = 0;
         for (uint32_t i = 0; i < waitCount; ++i)
         {
             if (waits[i].semaphore && waits[i].semaphore->impl)
-                cppWaits.push_back({ waits[i].semaphore->impl.get(), waits[i].value });
+                waitDst[wCount++] = { waits[i].semaphore->impl.get(), waits[i].value };
         }
-        cppSignals.reserve(signalCount);
+
+        std::array<NRI::TimelinePoint, kInlineMax> sigStack{};
+        std::vector<NRI::TimelinePoint> sigHeap;
+        NRI::TimelinePoint* sigDst = sigStack.data();
+        if (signalCount > kInlineMax)
+        {
+            sigHeap.resize(signalCount);
+            sigDst = sigHeap.data();
+        }
+        uint32_t sCount = 0;
         for (uint32_t i = 0; i < signalCount; ++i)
         {
             if (signals[i].semaphore && signals[i].semaphore->impl)
-                cppSignals.push_back({ signals[i].semaphore->impl.get(), signals[i].value });
+                sigDst[sCount++] = { signals[i].semaphore->impl.get(), signals[i].value };
         }
-        device->impl->submit(toCpp(queue), cmds, cppWaits, cppSignals);
+        device->impl->submit(toCpp(queue),
+                             std::span<NRI::CommandBuffer* const>(cmdDst, cmdCount),
+                             std::span<const NRI::TimelinePoint>(waitDst, wCount),
+                             std::span<const NRI::TimelinePoint>(sigDst, sCount));
         return NRI_SUCCESS;
     }
     catch (const std::exception& e)
@@ -680,51 +767,64 @@ void NRI_CALL nriDestroyCommandBuffer(NriCommandBuffer commandBuffer)
 
 void NRI_CALL nriCmdBegin(NriCommandBuffer cmd, uint32_t index, bool oneTimeSubmit)
 {
-    if (cmd && cmd->impl) cmd->impl->begin(index, oneTimeSubmit);
+    if (!cmd || !cmd->impl) return;
+    try { cmd->impl->begin(index, oneTimeSubmit); }
+    catch (const std::exception& e) { translateException(e); }
 }
 
 void NRI_CALL nriCmdEnd(NriCommandBuffer cmd, uint32_t index)
 {
-    if (cmd && cmd->impl) cmd->impl->end(index);
+    if (!cmd || !cmd->impl) return;
+    try { cmd->impl->end(index); }
+    catch (const std::exception& e) { translateException(e); }
 }
 
 void NRI_CALL nriCmdBeginRendering(NriCommandBuffer cmd, const NriRenderDesc* desc)
 {
     if (!cmd || !cmd->impl || !desc)
         return;
-    NRI::RenderDesc cppDesc{};
-    cppDesc.renderArea = { desc->renderArea.width, desc->renderArea.height };
-    cppDesc.isSwapchainPass = desc->isSwapchainPass;
-    cppDesc.colorAttachments.reserve(desc->colorAttachmentCount);
-    for (uint32_t i = 0; i < desc->colorAttachmentCount; ++i)
+    if (desc->colorAttachmentCount > 0 && !desc->colorAttachments)
+        return;
+    try
     {
-        const NriRenderAttachDesc& src = desc->colorAttachments[i];
-        NRI::RenderAttachDesc dst{};
-        dst.attachmentSwapchain = src.attachmentSwapchain ? src.attachmentSwapchain->impl.get() : nullptr;
-        dst.attachment = src.attachment ? src.attachment->impl.get() : nullptr;
-        dst.resolve = src.resolve ? src.resolve->impl.get() : nullptr;
-        dst.resolveSwapchain = src.resolveSwapchain ? src.resolveSwapchain->impl.get() : nullptr;
-        dst.resolveImageIndex = src.resolveImageIndex;
-        dst.loadOP = toCpp(src.loadOp);
-        dst.storeOP = toCpp(src.storeOp);
-        dst.clearColor = { src.clearColor.r, src.clearColor.g, src.clearColor.b, src.clearColor.a };
-        dst.clearDepth = { src.clearDepth.depth, src.clearDepth.stencil };
-        cppDesc.colorAttachments.push_back(dst);
+        NRI::RenderDesc cppDesc{};
+        cppDesc.renderArea = { desc->renderArea.width, desc->renderArea.height };
+        cppDesc.isSwapchainPass = desc->isSwapchainPass;
+        cppDesc.colorAttachments.reserve(desc->colorAttachmentCount);
+        for (uint32_t i = 0; i < desc->colorAttachmentCount; ++i)
+        {
+            const NriRenderAttachDesc& src = desc->colorAttachments[i];
+            NRI::RenderAttachDesc dst{};
+            dst.attachmentSwapchain = src.attachmentSwapchain ? src.attachmentSwapchain->impl.get() : nullptr;
+            dst.attachment = src.attachment ? src.attachment->impl.get() : nullptr;
+            dst.resolve = src.resolve ? src.resolve->impl.get() : nullptr;
+            dst.resolveSwapchain = src.resolveSwapchain ? src.resolveSwapchain->impl.get() : nullptr;
+            dst.resolveImageIndex = src.resolveImageIndex;
+            dst.loadOP = toCpp(src.loadOp);
+            dst.storeOP = toCpp(src.storeOp);
+            dst.clearColor = { src.clearColor.r, src.clearColor.g, src.clearColor.b, src.clearColor.a };
+            dst.clearDepth = { src.clearDepth.depth, src.clearDepth.stencil };
+            cppDesc.colorAttachments.push_back(dst);
+        }
+        if (desc->hasDepthAttachment)
+        {
+            const NriRenderAttachDesc& src = desc->depthAttachment;
+            cppDesc.depthAttachment.attachmentSwapchain = src.attachmentSwapchain ? src.attachmentSwapchain->impl.get() : nullptr;
+            cppDesc.depthAttachment.attachment = src.attachment ? src.attachment->impl.get() : nullptr;
+            cppDesc.depthAttachment.resolve = src.resolve ? src.resolve->impl.get() : nullptr;
+            cppDesc.depthAttachment.resolveSwapchain = src.resolveSwapchain ? src.resolveSwapchain->impl.get() : nullptr;
+            cppDesc.depthAttachment.resolveImageIndex = src.resolveImageIndex;
+            cppDesc.depthAttachment.loadOP = toCpp(src.loadOp);
+            cppDesc.depthAttachment.storeOP = toCpp(src.storeOp);
+            cppDesc.depthAttachment.clearColor = { src.clearColor.r, src.clearColor.g, src.clearColor.b, src.clearColor.a };
+            cppDesc.depthAttachment.clearDepth = { src.clearDepth.depth, src.clearDepth.stencil };
+        }
+        cmd->impl->beginRendering(cppDesc);
     }
-    if (desc->hasDepthAttachment)
+    catch (const std::exception& e)
     {
-        const NriRenderAttachDesc& src = desc->depthAttachment;
-        cppDesc.depthAttachment.attachmentSwapchain = src.attachmentSwapchain ? src.attachmentSwapchain->impl.get() : nullptr;
-        cppDesc.depthAttachment.attachment = src.attachment ? src.attachment->impl.get() : nullptr;
-        cppDesc.depthAttachment.resolve = src.resolve ? src.resolve->impl.get() : nullptr;
-        cppDesc.depthAttachment.resolveSwapchain = src.resolveSwapchain ? src.resolveSwapchain->impl.get() : nullptr;
-        cppDesc.depthAttachment.resolveImageIndex = src.resolveImageIndex;
-        cppDesc.depthAttachment.loadOP = toCpp(src.loadOp);
-        cppDesc.depthAttachment.storeOP = toCpp(src.storeOp);
-        cppDesc.depthAttachment.clearColor = { src.clearColor.r, src.clearColor.g, src.clearColor.b, src.clearColor.a };
-        cppDesc.depthAttachment.clearDepth = { src.clearDepth.depth, src.clearDepth.stencil };
+        translateException(e);
     }
-    cmd->impl->beginRendering(cppDesc);
 }
 
 void NRI_CALL nriCmdEndRendering(NriCommandBuffer cmd)
@@ -1060,29 +1160,53 @@ void NRI_CALL nriCmdResourceBarriers(NriCommandBuffer cmd,
 {
     if (!cmd || !cmd->impl)
         return;
-    std::vector<NRI::TextureBarrierDesc> texVec;
-    texVec.reserve(textureCount);
-    for (uint32_t i = 0; i < textureCount; ++i)
+    if ((textureCount > 0 && !textures) || (bufferCount > 0 && !buffers))
+        return;
+    try
     {
-        texVec.push_back({
-            textures[i].texture ? textures[i].texture->impl.get() : nullptr,
-            { textures[i].before.access, textures[i].before.stages },
-            { textures[i].after.access, textures[i].after.stages },
-            textures[i].mipOffset,
-            textures[i].mipCount
-        });
+        constexpr uint32_t kInlineMax = 16;
+        std::array<NRI::TextureBarrierDesc, kInlineMax> texStack{};
+        std::vector<NRI::TextureBarrierDesc> texHeap;
+        NRI::TextureBarrierDesc* texDst = texStack.data();
+        if (textureCount > kInlineMax)
+        {
+            texHeap.resize(textureCount);
+            texDst = texHeap.data();
+        }
+        for (uint32_t i = 0; i < textureCount; ++i)
+        {
+            texDst[i] = {
+                textures[i].texture ? textures[i].texture->impl.get() : nullptr,
+                { textures[i].before.access, textures[i].before.stages },
+                { textures[i].after.access, textures[i].after.stages },
+                textures[i].mipOffset,
+                textures[i].mipCount
+            };
+        }
+
+        std::array<NRI::BufferBarrierDesc, kInlineMax> bufStack{};
+        std::vector<NRI::BufferBarrierDesc> bufHeap;
+        NRI::BufferBarrierDesc* bufDst = bufStack.data();
+        if (bufferCount > kInlineMax)
+        {
+            bufHeap.resize(bufferCount);
+            bufDst = bufHeap.data();
+        }
+        for (uint32_t i = 0; i < bufferCount; ++i)
+        {
+            bufDst[i] = {
+                buffers[i].buffer ? buffers[i].buffer->impl.get() : nullptr,
+                { buffers[i].before.access, buffers[i].before.stages },
+                { buffers[i].after.access, buffers[i].after.stages }
+            };
+        }
+        cmd->impl->resourceBarriers(std::span<const NRI::TextureBarrierDesc>(texDst, textureCount),
+                                    std::span<const NRI::BufferBarrierDesc>(bufDst, bufferCount));
     }
-    std::vector<NRI::BufferBarrierDesc> bufVec;
-    bufVec.reserve(bufferCount);
-    for (uint32_t i = 0; i < bufferCount; ++i)
+    catch (const std::exception& e)
     {
-        bufVec.push_back({
-            buffers[i].buffer ? buffers[i].buffer->impl.get() : nullptr,
-            { buffers[i].before.access, buffers[i].before.stages },
-            { buffers[i].after.access, buffers[i].after.stages }
-        });
+        translateException(e);
     }
-    cmd->impl->resourceBarriers(texVec, bufVec);
 }
 
 void NRI_CALL nriCmdBeginDebugLabel(NriCommandBuffer cmd, const char* label)
@@ -1251,8 +1375,19 @@ void NRI_CALL nriTextureUploadFromBuffer(NriTexture texture, NriCommandBuffer cm
 {
     if (!texture || !texture->impl || !cmdBuffer || !cmdBuffer->impl || !stagingBuffer || !stagingBuffer->impl)
         return;
-    std::vector<size_t> offsets(mipOffsets, mipOffsets + mipOffsetCount);
-    texture->impl->uploadFromBuffer(*cmdBuffer->impl, *stagingBuffer->impl, width, height, mipLevels, offsets);
+    if (mipOffsetCount > 0 && !mipOffsets)
+        return;
+    try
+    {
+        std::vector<size_t> offsets;
+        if (mipOffsets && mipOffsetCount > 0)
+            offsets.assign(mipOffsets, mipOffsets + mipOffsetCount);
+        texture->impl->uploadFromBuffer(*cmdBuffer->impl, *stagingBuffer->impl, width, height, mipLevels, offsets);
+    }
+    catch (const std::exception& e)
+    {
+        translateException(e);
+    }
 }
 
 void NRI_CALL nriTextureRecordUpload(NriTexture texture, NriCommandBuffer cmdBuffer, NriBuffer stagingBuffer,
@@ -1260,8 +1395,19 @@ void NRI_CALL nriTextureRecordUpload(NriTexture texture, NriCommandBuffer cmdBuf
 {
     if (!texture || !texture->impl || !cmdBuffer || !cmdBuffer->impl || !stagingBuffer || !stagingBuffer->impl)
         return;
-    std::vector<size_t> offsets(mipOffsets, mipOffsets + mipOffsetCount);
-    texture->impl->recordUpload(*cmdBuffer->impl, *stagingBuffer->impl, stagingOffset, offsets);
+    if (mipOffsetCount > 0 && !mipOffsets)
+        return;
+    try
+    {
+        std::vector<size_t> offsets;
+        if (mipOffsets && mipOffsetCount > 0)
+            offsets.assign(mipOffsets, mipOffsets + mipOffsetCount);
+        texture->impl->recordUpload(*cmdBuffer->impl, *stagingBuffer->impl, stagingOffset, offsets);
+    }
+    catch (const std::exception& e)
+    {
+        translateException(e);
+    }
 }
 
 void NRI_CALL nriTextureRecordInitialLayout(NriTexture texture, NriCommandBuffer cmdBuffer)
@@ -1543,17 +1689,30 @@ NriResult NRI_CALL nriCreateTimelineSemaphore(NriDevice device, uint64_t initial
 
 void NRI_CALL nriDestroyTimelineSemaphore(NriTimelineSemaphore semaphore)
 {
+    if (!semaphore)
+        return;
+    if (semaphore->borrowed)
+    {
+        NRI_LOG_WARN("nriDestroyTimelineSemaphore: ignoring borrowed sparse timeline semaphore owned by NriDevice.");
+        return;
+    }
     deferredRelease(semaphore);
 }
 
 uint64_t NRI_CALL nriGetTimelineSemaphoreValue(NriTimelineSemaphore semaphore)
 {
-    return semaphore && semaphore->impl ? semaphore->impl->getValue() : 0;
+    if (!semaphore || !semaphore->impl)
+        return 0;
+    try { return semaphore->impl->getValue(); }
+    catch (const std::exception& e) { translateException(e); return 0; }
 }
 
 void NRI_CALL nriWaitTimelineSemaphore(NriTimelineSemaphore semaphore, uint64_t value)
 {
-    if (semaphore && semaphore->impl) semaphore->impl->wait(value);
+    if (!semaphore || !semaphore->impl)
+        return;
+    try { semaphore->impl->wait(value); }
+    catch (const std::exception& e) { translateException(e); }
 }
 
 // -----------------------------------------------------------------------------
@@ -1564,10 +1723,18 @@ NriAccelerationStructureBuildSizes NRI_CALL nriGetAccelerationStructureBuildSize
 {
     if (!device || !device->impl || !desc)
         return {};
-    std::vector<NRI::AccelerationStructureTrianglesDesc> tris;
-    const auto cppDesc = toCpp(*desc, tris);
-    const auto sizes = device->impl->getAccelerationStructureBuildSizes(cppDesc);
-    return { sizes.accelerationStructureSize, sizes.buildScratchSize, sizes.updateScratchSize };
+    try
+    {
+        std::vector<NRI::AccelerationStructureTrianglesDesc> tris;
+        const auto cppDesc = toCpp(*desc, tris);
+        const auto sizes = device->impl->getAccelerationStructureBuildSizes(cppDesc);
+        return { sizes.accelerationStructureSize, sizes.buildScratchSize, sizes.updateScratchSize };
+    }
+    catch (const std::exception& e)
+    {
+        translateException(e);
+        return {};
+    }
 }
 
 NriResult NRI_CALL nriCreateAccelerationStructure(NriDevice device, const NriAccelerationStructureDesc* desc, NriAccelerationStructure* outAS)
@@ -1763,18 +1930,26 @@ void NRI_CALL nriBakeShaderTable(uint8_t* uploadCpuVA, uint64_t uploadGpuVA,
                                  const uint32_t* callableIndices, uint32_t callableCount,
                                  NriShaderTableState* outState)
 {
-    if (!outState) return;
-    NRI::ShaderTableState state{};
-    NRI::bakeShaderTable(
-        uploadCpuVA, uploadGpuVA, shaderGroupHandles, handleSize, baseAlignment, rayGenShaderGroupIndex,
-        std::span<const uint32_t>(missIndices, missCount),
-        std::span<const uint32_t>(hitIndices, hitCount),
-        std::span<const uint32_t>(callableIndices, callableCount),
-        state);
-    outState->rayGen = { state.rayGen.deviceAddress, state.rayGen.stride, state.rayGen.size };
-    outState->miss = { state.miss.deviceAddress, state.miss.stride, state.miss.size };
-    outState->hitGroups = { state.hitGroups.deviceAddress, state.hitGroups.stride, state.hitGroups.size };
-    outState->callable = { state.callable.deviceAddress, state.callable.stride, state.callable.size };
+    if (!outState || !uploadCpuVA || !shaderGroupHandles) return;
+    if ((missCount > 0 && !missIndices) || (hitCount > 0 && !hitIndices) || (callableCount > 0 && !callableIndices)) return;
+    try
+    {
+        NRI::ShaderTableState state{};
+        NRI::bakeShaderTable(
+            uploadCpuVA, uploadGpuVA, shaderGroupHandles, handleSize, baseAlignment, rayGenShaderGroupIndex,
+            missIndices ? std::span<const uint32_t>(missIndices, missCount) : std::span<const uint32_t>{},
+            hitIndices ? std::span<const uint32_t>(hitIndices, hitCount) : std::span<const uint32_t>{},
+            callableIndices ? std::span<const uint32_t>(callableIndices, callableCount) : std::span<const uint32_t>{},
+            state);
+        outState->rayGen = { state.rayGen.deviceAddress, state.rayGen.stride, state.rayGen.size };
+        outState->miss = { state.miss.deviceAddress, state.miss.stride, state.miss.size };
+        outState->hitGroups = { state.hitGroups.deviceAddress, state.hitGroups.stride, state.hitGroups.size };
+        outState->callable = { state.callable.deviceAddress, state.callable.stride, state.callable.size };
+    }
+    catch (const std::exception& e)
+    {
+        translateException(e);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2036,26 +2211,43 @@ void NRI_CALL nriFreeCompiledShaderBytes(char* bytes)
 
 void NRI_CALL nriSetShaderProgressCallbacks(const NriShaderProgressCallbacks* callbacks)
 {
+    std::lock_guard lock(g_cCallbackMutex);
     if (!callbacks)
     {
         NRI::SetShaderProgress(nullptr);
+        g_cShaderProgress = {};
         return;
     }
     g_cShaderProgress = *callbacks;
     g_cppShaderProgress.OnCompile = [](const std::string& src)
     {
-        if (g_cShaderProgress.onCompile)
-            g_cShaderProgress.onCompile(src.c_str(), g_cShaderProgress.userData);
+        NriShaderProgressCallbacks copy{};
+        {
+            std::lock_guard cbLock(g_cCallbackMutex);
+            copy = g_cShaderProgress;
+        }
+        if (copy.onCompile)
+            copy.onCompile(src.c_str(), copy.userData);
     };
     g_cppShaderProgress.OnPipelineCreated = []()
     {
-        if (g_cShaderProgress.onPipelineCreated)
-            g_cShaderProgress.onPipelineCreated(g_cShaderProgress.userData);
+        NriShaderProgressCallbacks copy{};
+        {
+            std::lock_guard cbLock(g_cCallbackMutex);
+            copy = g_cShaderProgress;
+        }
+        if (copy.onPipelineCreated)
+            copy.onPipelineCreated(copy.userData);
     };
     g_cppShaderProgress.OnIdle = []()
     {
-        if (g_cShaderProgress.onIdle)
-            g_cShaderProgress.onIdle(g_cShaderProgress.userData);
+        NriShaderProgressCallbacks copy{};
+        {
+            std::lock_guard cbLock(g_cCallbackMutex);
+            copy = g_cShaderProgress;
+        }
+        if (copy.onIdle)
+            copy.onIdle(copy.userData);
     };
     NRI::SetShaderProgress(&g_cppShaderProgress);
 }
@@ -2237,13 +2429,22 @@ NriResult NRI_CALL nriUpscalerGetOptimalSettings(NriUpscaler upscaler, NriUpscal
 {
     if (!upscaler || !upscaler->impl || !outSettings)
         return NRI_ERROR_INVALID_ARGUMENT;
-    return upscaler->impl->getOptimalSettings(mode, { outputSize.width, outputSize.height }, *outSettings);
+    try
+    {
+        return upscaler->impl->getOptimalSettings(mode, { outputSize.width, outputSize.height }, *outSettings);
+    }
+    catch (const std::exception& e)
+    {
+        return translateException(e);
+    }
 }
 
 void NRI_CALL nriUpscalerReset(NriUpscaler upscaler)
 {
-    if (upscaler && upscaler->impl)
-        upscaler->impl->reset();
+    if (!upscaler || !upscaler->impl)
+        return;
+    try { upscaler->impl->reset(); }
+    catch (const std::exception& e) { translateException(e); }
 }
 
 bool NRI_CALL nriCmdEvaluateUpscaler(NriCommandBuffer cmd, NriUpscaler upscaler, const NriUpscalerEvaluateDesc* desc)
@@ -2251,21 +2452,29 @@ bool NRI_CALL nriCmdEvaluateUpscaler(NriCommandBuffer cmd, NriUpscaler upscaler,
     if (!cmd || !cmd->impl || !upscaler || !upscaler->impl || !desc)
         return false;
 
-    auto unwrapTex = [](NriTexture t) -> NRI::Texture2D* { return t ? t->impl.get() : nullptr; };
-    const NRI::UpscalerTextures textures{
-        .inputColor = unwrapTex(desc->inputColor),
-        .outputColor = unwrapTex(desc->outputColor),
-        .depth = unwrapTex(desc->depth),
-        .motionVectors = unwrapTex(desc->motionVectors),
-        .albedo = unwrapTex(desc->albedo),
-        .specularAlbedo = unwrapTex(desc->specularAlbedo),
-        .normal = unwrapTex(desc->normal),
-        .roughness = unwrapTex(desc->roughness),
-        .specularHitDistance = unwrapTex(desc->specularHitDistance),
-        .specularMotionVectors = unwrapTex(desc->specularMotionVectors),
-        .colorBeforeTransparency = unwrapTex(desc->colorBeforeTransparency)
-    };
-    return upscaler->impl->evaluate(*cmd->impl, textures, *desc);
+    try
+    {
+        auto unwrapTex = [](NriTexture t) -> NRI::Texture2D* { return t ? t->impl.get() : nullptr; };
+        const NRI::UpscalerTextures textures{
+            .inputColor = unwrapTex(desc->inputColor),
+            .outputColor = unwrapTex(desc->outputColor),
+            .depth = unwrapTex(desc->depth),
+            .motionVectors = unwrapTex(desc->motionVectors),
+            .albedo = unwrapTex(desc->albedo),
+            .specularAlbedo = unwrapTex(desc->specularAlbedo),
+            .normal = unwrapTex(desc->normal),
+            .roughness = unwrapTex(desc->roughness),
+            .specularHitDistance = unwrapTex(desc->specularHitDistance),
+            .specularMotionVectors = unwrapTex(desc->specularMotionVectors),
+            .colorBeforeTransparency = unwrapTex(desc->colorBeforeTransparency)
+        };
+        return upscaler->impl->evaluate(*cmd->impl, textures, *desc);
+    }
+    catch (const std::exception& e)
+    {
+        translateException(e);
+        return false;
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2309,7 +2518,14 @@ NriResult NRI_CALL nriResizeDenoiser(NriDenoiser denoiser, uint32_t width, uint3
 {
     if (!denoiser || !denoiser->impl)
         return NRI_ERROR_INVALID_ARGUMENT;
-    return denoiser->impl->resize(width, height);
+    try
+    {
+        return denoiser->impl->resize(width, height);
+    }
+    catch (const std::exception& e)
+    {
+        return translateException(e);
+    }
 }
 
 bool NRI_CALL nriDenoiserBeginFrame(NriDenoiser denoiser, const NriDenoiserCommonSettings* settings)

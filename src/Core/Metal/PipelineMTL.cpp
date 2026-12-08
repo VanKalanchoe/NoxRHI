@@ -680,17 +680,22 @@ namespace NRI
     PipelineMTL::BuildStats PipelineMTL::FinishPendingBuilds()
     {
         BuildStats stats;
-        std::vector<PipelineMTL*> pending;
-        {
-            std::lock_guard lock(s_pendingMutex);
-            pending.swap(s_pending);
-        }
         ShaderProgress* progress = GetShaderProgress();
-        for (PipelineMTL* pipeline : pending)
+        for (;;)
         {
+            PipelineMTL* pipeline = nullptr;
+            std::shared_ptr<AsyncBuild> async;
             {
-                std::unique_lock lock(pipeline->m_async->Mutex);
-                while (!pipeline->m_async->Finished.wait_for(lock, std::chrono::milliseconds(30), [&] { return pipeline->m_async->Done; }))
+                std::lock_guard lock(s_pendingMutex);
+                if (s_pending.empty())
+                    break;
+                pipeline = s_pending.front();
+                async = pipeline->m_async;
+            }
+            if (async)
+            {
+                std::unique_lock lock(async->Mutex);
+                while (!async->Finished.wait_for(lock, std::chrono::milliseconds(30), [&] { return async->Done; }))
                 {
                     lock.unlock();
                     if (progress && progress->OnIdle)
@@ -698,10 +703,22 @@ namespace NRI
                     lock.lock();
                 }
             }
+            bool stillAlive = false;
+            {
+                std::lock_guard lock(s_pendingMutex);
+                auto it = std::find(s_pending.begin(), s_pending.end(), pipeline);
+                if (it != s_pending.end())
+                {
+                    s_pending.erase(it);
+                    stillAlive = true;
+                }
+            }
+            if (!stillAlive)
+                continue;
             try
             {
                 pipeline->ensureBuilt();
-                ++(pipeline->m_async->Compiled ? stats.Compiled : stats.Parallel);
+                ++(async && async->Compiled ? stats.Compiled : stats.Parallel);
             }
             catch (const std::exception& e)
             {

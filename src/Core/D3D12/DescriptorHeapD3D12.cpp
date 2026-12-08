@@ -127,8 +127,11 @@ namespace NRI
 
     void DescriptorHeapD3D12::freeSlot(uint32_t slot)
     {
+        if (slot == ~0u || slot >= m_numDescriptors)
+            return;
         std::scoped_lock lock(m_mutex);
-        m_freeSlots.push_back(slot);
+        if (std::find(m_freeSlots.begin(), m_freeSlots.end(), slot) == m_freeSlots.end())
+            m_freeSlots.push_back(slot);
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE DescriptorHeapD3D12::getCpuHandle(uint32_t slot) const
@@ -148,7 +151,9 @@ namespace NRI
     void DescriptorHeapD3D12::registerTexture(Texture& texture, TextureUsage usageOverride)
     {
         auto& texD3D12 = static_cast<TextureD3D12&>(texture);
-        uint32_t slot = allocateSlot();
+        uint32_t slot = texD3D12.GetDescriptorIndexSlot();
+        if (slot == ~0u)
+            slot = allocateSlot();
 
         D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = getCpuHandle(slot);
         TextureUsage effectiveUsage = (usageOverride != TextureUsage::Default) ? usageOverride : texD3D12.getUsage();
@@ -157,8 +162,15 @@ namespace NRI
         {
             D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
             uavDesc.Format = texD3D12.getDxgiFormat();
-            const uint32_t totalSlices = texD3D12.getDesc().isCubeMap ? 6u * texD3D12.getArrayLayers() : texD3D12.getArrayLayers();
-            if (totalSlices > 1)
+            const uint32_t totalSlices = resolveTextureArrayLayers(texD3D12.getDesc());
+            if (texD3D12.getDesc().depth > 1)
+            {
+                uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                uavDesc.Texture3D.MipSlice = 0;
+                uavDesc.Texture3D.FirstWSlice = 0;
+                uavDesc.Texture3D.WSize = texD3D12.getDesc().depth;
+            }
+            else if (totalSlices > 1)
             {
                 uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
                 uavDesc.Texture2DArray.MipSlice = 0;
@@ -222,7 +234,7 @@ namespace NRI
         D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = getCpuHandle(slot);
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
         uavDesc.Format = texD3D12.getDxgiFormat();
-        const uint32_t totalSlices = texD3D12.getDesc().isCubeMap ? 6u * texD3D12.getArrayLayers() : texD3D12.getArrayLayers();
+        const uint32_t totalSlices = resolveTextureArrayLayers(texD3D12.getDesc());
         if (texD3D12.getDesc().depth > 1)
         {
             uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
@@ -298,7 +310,21 @@ namespace NRI
     uint32_t DescriptorHeapD3D12::registerAccelerationStructure(AccelerationStructure& as, uint32_t slot)
     {
         auto& asD3D12 = static_cast<AccelerationStructureD3D12&>(as);
-        uint32_t assignedSlot = (slot != ~0u) ? slot : allocateSlot();
+        uint32_t assignedSlot = ~0u;
+        if (slot == ~0u)
+        {
+            assignedSlot = allocateSlot();
+        }
+        else
+        {
+            if (slot >= m_numDescriptors)
+                throw std::runtime_error("DescriptorHeapD3D12: acceleration structure slot exceeds heap capacity.");
+            std::scoped_lock lock(m_mutex);
+            std::erase(m_freeSlots, slot);
+            if (slot >= m_nextFreeSlot)
+                m_nextFreeSlot = slot + 1;
+            assignedSlot = slot;
+        }
 
         D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = getCpuHandle(assignedSlot);
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};

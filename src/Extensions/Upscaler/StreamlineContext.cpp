@@ -593,10 +593,11 @@ namespace NRI
         outSettings.optimalSharpness = 0.0f;
 
 #if defined(NRI_ENABLE_STREAMLINE)
-        if (!m_initialized || !m_impl->dlssSupported || mode == NRI_UPSCALER_MODE_OFF ||
+        const bool featureSupported = (type == NRI_UPSCALER_TYPE_DLSS_RR) ? m_impl->dlssRRSupported : m_impl->dlssSupported;
+        if (!m_initialized || !featureSupported || mode == NRI_UPSCALER_MODE_OFF ||
             outputSize.width == 0 || outputSize.height == 0)
         {
-            return NRI_SUCCESS;
+            return (!m_initialized || !featureSupported) ? NRI_ERROR_UNSUPPORTED : NRI_SUCCESS;
         }
 
         if (type == NRI_UPSCALER_TYPE_DLSS_RR && m_impl->dlssRRSupported)
@@ -671,7 +672,8 @@ namespace NRI
                                      const NriUpscalerEvaluateDesc& desc)
     {
 #if defined(NRI_ENABLE_STREAMLINE)
-        if (!m_initialized || !m_impl->dlssSupported)
+        const bool featureSupported = (type == NRI_UPSCALER_TYPE_DLSS_RR) ? m_impl->dlssRRSupported : m_impl->dlssSupported;
+        if (!m_initialized || !featureSupported)
             return false;
 
         if (!textures.inputColor || !textures.outputColor || !textures.depth || !textures.motionVectors)

@@ -15,16 +15,36 @@ namespace NRI
     };
 
     // Thread-safe deferred deletion queue keyed by GPU queue timeline values.
-    // Every destroyed GPU resource is held here until all queues have reached or
-    // passed the timeline values that were submitted when the resource was released.
+    // Every destroyed GPU resource is held in a pending staging list until the next
+    // frame/queue submission stamps it with that submission's timeline values, and is
+    // then released once all queues have reached or passed those timeline values.
     class DeferredDeletionQueue
     {
     public:
+        static bool isCollectingOnCurrentThread() noexcept { return t_collecting; }
+
+        template <typename Fn>
+        void enqueue(Fn&& destroyer)
+        {
+            std::lock_guard lock(m_mutex);
+            m_pending.push_back(std::function<void()>(std::forward<Fn>(destroyer)));
+        }
+
         template <typename Fn>
         void enqueue(const QueueTimelineValues& fenceValues, Fn&& destroyer)
         {
             std::lock_guard lock(m_mutex);
             m_entries.push_back(Entry{ fenceValues, std::function<void()>(std::forward<Fn>(destroyer)) });
+        }
+
+        void stampPending(const QueueTimelineValues& submitted)
+        {
+            std::lock_guard lock(m_mutex);
+            while (!m_pending.empty())
+            {
+                m_entries.push_back(Entry{ submitted, std::move(m_pending.front()) });
+                m_pending.pop_front();
+            }
         }
 
         void collect(const QueueTimelineValues& completed)
@@ -48,36 +68,65 @@ namespace NRI
                     }
                 }
             }
-            for (Entry& entry : ready)
+            const bool prev = t_collecting;
+            t_collecting = true;
+            try
             {
-                if (entry.destroy)
-                    entry.destroy();
-            }
-        }
-
-        void drain()
-        {
-            for (;;)
-            {
-                std::deque<Entry> batch;
-                {
-                    std::lock_guard lock(m_mutex);
-                    if (m_entries.empty())
-                        return;
-                    batch.swap(m_entries);
-                }
-                for (Entry& entry : batch)
+                for (Entry& entry : ready)
                 {
                     if (entry.destroy)
                         entry.destroy();
                 }
             }
+            catch (...)
+            {
+                t_collecting = prev;
+                throw;
+            }
+            t_collecting = prev;
+        }
+
+        void drain()
+        {
+            const bool prev = t_collecting;
+            t_collecting = true;
+            try
+            {
+                for (;;)
+                {
+                    std::deque<Entry> batch;
+                    std::deque<std::function<void()>> pendingBatch;
+                    {
+                        std::lock_guard lock(m_mutex);
+                        if (m_entries.empty() && m_pending.empty())
+                            break;
+                        batch.swap(m_entries);
+                        pendingBatch.swap(m_pending);
+                    }
+                    for (Entry& entry : batch)
+                    {
+                        if (entry.destroy)
+                            entry.destroy();
+                    }
+                    for (auto& fn : pendingBatch)
+                    {
+                        if (fn)
+                            fn();
+                    }
+                }
+            }
+            catch (...)
+            {
+                t_collecting = prev;
+                throw;
+            }
+            t_collecting = prev;
         }
 
         bool empty() const
         {
             std::lock_guard lock(m_mutex);
-            return m_entries.empty();
+            return m_entries.empty() && m_pending.empty();
         }
 
     private:
@@ -87,7 +136,9 @@ namespace NRI
             std::function<void()> destroy;
         };
 
+        static inline thread_local bool t_collecting = false;
         mutable std::mutex m_mutex;
+        std::deque<std::function<void()>> m_pending;
         std::deque<Entry> m_entries;
     };
 }

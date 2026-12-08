@@ -81,7 +81,7 @@ namespace NRI
         resDesc.Alignment = 0;
         resDesc.Width = m_desc.width;
         resDesc.Height = m_desc.height;
-        resDesc.DepthOrArraySize = static_cast<UINT16>(is3D ? m_desc.depth : (m_desc.isCubeMap ? 6 * m_desc.arrayLayers : m_desc.arrayLayers));
+        resDesc.DepthOrArraySize = static_cast<UINT16>(is3D ? m_desc.depth : resolveTextureArrayLayers(m_desc));
         resDesc.MipLevels = static_cast<UINT16>(m_desc.mipLevels);
         resDesc.Format = m_desc.usage == TextureUsage::DepthStencilAttachment ? DXGI_FORMAT_R32_TYPELESS : m_dxgiFormat;
         resDesc.SampleDesc.Count = m_desc.sampleCount;
@@ -196,6 +196,7 @@ namespace NRI
                 for (uint32_t row = 0; row < totalRows; ++row)
                     std::memcpy(dstBytes + static_cast<size_t>(row) * rowPitch, srcBytes + static_cast<size_t>(row) * rawPitch, rawPitch);
                 tmpBuf->unmap();
+                bufferD3D12->unmap();
 
                 srcResource = tmpBuf->getNativeBuffer();
                 srcOffset = 0;
@@ -207,8 +208,8 @@ namespace NRI
             src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             src.PlacedFootprint.Offset = srcOffset;
             src.PlacedFootprint.Footprint.Format = m_dxgiFormat;
-            src.PlacedFootprint.Footprint.Width = curWidth;
-            src.PlacedFootprint.Footprint.Height = curHeight;
+            src.PlacedFootprint.Footprint.Width = (blockSize > 1) ? std::max(blockSize, (curWidth + blockSize - 1) & ~(blockSize - 1)) : curWidth;
+            src.PlacedFootprint.Footprint.Height = (blockSize > 1) ? std::max(blockSize, (curHeight + blockSize - 1) & ~(blockSize - 1)) : curHeight;
             src.PlacedFootprint.Footprint.Depth = curDepth;
             src.PlacedFootprint.Footprint.RowPitch = rowPitch;
 

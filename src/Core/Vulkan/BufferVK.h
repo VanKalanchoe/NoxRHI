@@ -47,5 +47,6 @@ namespace NRI
         uint64_t m_sparsePageSize = 0;
         std::vector<vma::raii::Allocation> m_sparsePages;
         std::string m_debugName;
+        bool m_manuallyMapped = false;
     };   
 }

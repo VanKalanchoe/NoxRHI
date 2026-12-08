@@ -1,10 +1,10 @@
 #define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
-#ifdef __APPLE__
-#include <SDL3/SDL_metal.h>
-#endif
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,7 +17,9 @@
 #include <NRIHPP/NRIExtensions.hpp>
 #include <NRIRenderGraph/RenderGraph.h>
 
-static int g_validationErrors = 0;
+#include "../Common/ExampleWindow.h"
+
+static std::atomic<int> g_validationErrors{ 0 };
 
 static void NRI_CALL onNriLog(NriLogLevel level, const char* message, void* userData)
 {
@@ -25,7 +27,7 @@ static void NRI_CALL onNriLog(NriLogLevel level, const char* message, void* user
     const char* tag = level == NRI_LOG_ERROR ? "ERROR" : level == NRI_LOG_WARN ? "WARN" : "INFO";
     std::fprintf(stderr, "[RenderGraphTriangle][%s] %s\n", tag, message);
     if (level == NRI_LOG_ERROR)
-        ++g_validationErrors;
+        g_validationErrors.fetch_add(1, std::memory_order_relaxed);
 }
 
 static void onRgLog(nri::RGLogLevel level, std::string_view message, void* userData)
@@ -34,27 +36,7 @@ static void onRgLog(nri::RGLogLevel level, std::string_view message, void* userD
     const char* tag = level == nri::RGLogLevel::Error ? "ERROR" : level == nri::RGLogLevel::Warn ? "WARN" : "INFO";
     std::fprintf(stderr, "[RenderGraphTriangle][RG][%s] %.*s\n", tag, static_cast<int>(message.size()), message.data());
     if (level == nri::RGLogLevel::Error)
-        ++g_validationErrors;
-}
-
-static nri::NativeWindowHandle getWindowHandle(SDL_Window* window, void** outMetalView)
-{
-    nri::NativeWindowHandle handle{};
-#ifdef _WIN32
-    (void)outMetalView;
-    handle.type = NRI_WINDOW_SYSTEM_WIN32;
-    handle.hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
-#elif defined(__APPLE__)
-    SDL_MetalView view = SDL_Metal_CreateView(window);
-    if (outMetalView)
-        *outMetalView = view;
-    handle.type = NRI_WINDOW_SYSTEM_METAL;
-    handle.hwnd = view ? SDL_Metal_GetLayer(view) : nullptr;
-#else
-    (void)window;
-    (void)outMetalView;
-#endif
-    return handle;
+        g_validationErrors.fetch_add(1, std::memory_order_relaxed);
 }
 
 static void applyBaselineDynamicState(nri::CommandBuffer& cmd)
@@ -101,8 +83,7 @@ namespace
 
     struct AppState
     {
-        SDL_Window* window = nullptr;
-        void* metalView = nullptr;
+        nox::Window window;
         int width = 800;
         int height = 600;
         int maxFrames = -1;
@@ -111,6 +92,8 @@ namespace
         bool needsResize = false;
         uint32_t frameNumber = 0;
         bool failed = false;
+        float elapsedTime = 0.0f;
+        std::chrono::steady_clock::time_point lastFrameTime = std::chrono::steady_clock::now();
 
         nri::Device device;
         nri::Swapchain swapchain;
@@ -118,6 +101,7 @@ namespace
         nri::DescriptorHeap samplerHeap;
         nri::ShaderCompiler compiler;
         nri::Pipeline trianglePipeline;
+        nri::Pipeline presentPipeline;
         nri::RenderGraph renderGraph;
     };
 }
@@ -125,7 +109,7 @@ namespace
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
 {
     auto state = std::make_unique<AppState>();
-    NriGraphicsAPI api = NRI_GRAPHICS_API_NONE;
+    NriGraphicsAPI api = nox::DefaultGraphicsAPI();
     for (int i = 1; i < argc; ++i)
     {
         if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
@@ -134,6 +118,8 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
             state->resizeTest = true;
         else if (std::strcmp(argv[i], "--vsync") == 0)
             state->vsync = true;
+        else if (std::strcmp(argv[i], "--none") == 0)
+            api = NRI_GRAPHICS_API_NONE;
         else if (std::strcmp(argv[i], "--vk") == 0 || std::strcmp(argv[i], "--vulkan") == 0)
             api = NRI_GRAPHICS_API_VULKAN;
         else if (std::strcmp(argv[i], "--dx12") == 0 || std::strcmp(argv[i], "--d3d12") == 0)
@@ -148,17 +134,10 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
         return SDL_APP_FAILURE;
     }
 
-    SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE;
-#ifdef __APPLE__
-    if (api == NRI_GRAPHICS_API_METAL)
-        winFlags |= SDL_WINDOW_METAL;
-#endif
-    state->window = SDL_CreateWindow("NoxRHI RenderGraphTriangle (NRIRenderGraph + NRIHPP)", state->width, state->height, winFlags);
-    if (!state->window)
-    {
-        std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+    if (!state->window.Create("NoxRHI RenderGraphTriangle (NRIRenderGraph + NRIHPP)", state->width, state->height, api))
         return SDL_APP_FAILURE;
-    }
+    state->width = state->window.PixelWidth();
+    state->height = state->window.PixelHeight();
 
     try
     {
@@ -169,7 +148,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
 #endif
         nri::DeviceDesc devDesc{};
         devDesc.api = api;
-        devDesc.window = getWindowHandle(state->window, &state->metalView);
+        devDesc.window = state->window.NativeHandle();
         devDesc.enableValidation = kEnableValidation;
         devDesc.shaderCacheDir = "shader_cache_triangle";
         devDesc.logCallback = onNriLog;
@@ -190,6 +169,9 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
         nri::SamplerDesc defaultSampler{};
         defaultSampler.magFilter = NRI_FILTER_LINEAR;
         defaultSampler.minFilter = NRI_FILTER_LINEAR;
+        defaultSampler.addressModeU = NRI_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
+        defaultSampler.addressModeV = NRI_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
+        defaultSampler.addressModeW = NRI_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
         defaultSampler.maxLod = 1000.0f;
         state->samplerHeap = state->device.createDescriptorHeap({
             .type = NRI_DESCRIPTOR_HEAP_SAMPLER,
@@ -217,6 +199,16 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
                 { NRI_SHADER_STAGE_VERTEX, "vertMain", shaderPath },
                 { NRI_SHADER_STAGE_FRAGMENT, "fragMain", shaderPath }
             },
+            .colorFormats = { NRI_FORMAT_R16G16B16A16_SFLOAT },
+            .buildNow = true
+        }, state->compiler.handle());
+
+        state->presentPipeline = state->device.createPipeline({
+            .type = NRI_PIPELINE_GRAPHICS,
+            .shaders = {
+                { NRI_SHADER_STAGE_VERTEX, "vsFullscreen", shaderPath },
+                { NRI_SHADER_STAGE_FRAGMENT, "psPresent", shaderPath }
+            },
             .colorFormats = { NRI_FORMAT_SURFACE },
             .buildNow = true
         }, state->compiler.handle());
@@ -233,6 +225,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
             if (queue == NRI_QUEUE_GRAPHICS)
                 applyBaselineDynamicState(cmd);
         });
+        state->lastFrameTime = std::chrono::steady_clock::now();
     }
     catch (const std::exception& e)
     {
@@ -253,7 +246,7 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
         return SDL_APP_SUCCESS;
     if (event->type == SDL_EVENT_WINDOW_RESIZED || event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event->type == SDL_EVENT_WINDOW_RESTORED)
     {
-        SDL_GetWindowSizeInPixels(state->window, &state->width, &state->height);
+        state->window.GetPixelSize(state->width, state->height);
         state->needsResize = true;
     }
     return SDL_APP_CONTINUE;
@@ -263,27 +256,34 @@ SDL_AppResult SDL_AppIterate(void* appstate)
 {
     auto* state = static_cast<AppState*>(appstate);
     if (state->maxFrames >= 0 && static_cast<int>(state->frameNumber) >= state->maxFrames)
-        return g_validationErrors > 0 ? SDL_APP_FAILURE : SDL_APP_SUCCESS;
+        return g_validationErrors.load(std::memory_order_relaxed) > 0 ? SDL_APP_FAILURE : SDL_APP_SUCCESS;
 
     try
     {
         if (state->resizeTest && state->frameNumber == 4)
         {
-            SDL_SetWindowSize(state->window, 1024, 720);
-            state->width = 1024;
-            state->height = 720;
+            state->window.SetLogicalSize(1024, 720);
+            state->width = state->window.PixelWidth();
+            state->height = state->window.PixelHeight();
             state->needsResize = true;
         }
 
-        const bool minimized = (SDL_GetWindowFlags(state->window) & SDL_WINDOW_MINIMIZED) != 0;
-        if (minimized || state->width <= 0 || state->height <= 0)
+        if (state->window.IsMinimized() || state->width <= 0 || state->height <= 0)
         {
             SDL_Delay(16);
+            state->lastFrameTime = std::chrono::steady_clock::now();
             return SDL_APP_CONTINUE;
         }
 
         if (state->needsResize)
         {
+            state->window.GetPixelSize(state->width, state->height);
+            if (state->width <= 0 || state->height <= 0)
+            {
+                SDL_Delay(16);
+                state->lastFrameTime = std::chrono::steady_clock::now();
+                return SDL_APP_CONTINUE;
+            }
             state->device.waitIdle();
             state->renderGraph.ReleaseResources();
             state->swapchain.reset();
@@ -295,7 +295,14 @@ SDL_AppResult SDL_AppIterate(void* appstate)
             state->needsResize = false;
         }
 
-        state->device.beginFrame(state->frameNumber);
+        const nri::Extent2D extent = state->swapchain.getExtent();
+        if (extent.width == 0 || extent.height == 0)
+        {
+            state->needsResize = true;
+            SDL_Delay(16);
+            state->lastFrameTime = std::chrono::steady_clock::now();
+            return SDL_APP_CONTINUE;
+        }
 
         const uint32_t frameSlot = state->frameNumber % kFramesInFlight;
         uint32_t imageIndex = 0;
@@ -305,49 +312,50 @@ SDL_AppResult SDL_AppIterate(void* appstate)
             return SDL_APP_CONTINUE;
         }
 
-        const nri::Extent2D extent = state->swapchain.getExtent();
-        if (extent.width == 0 || extent.height == 0)
-        {
-            state->needsResize = true;
-            SDL_Delay(16);
-            return SDL_APP_CONTINUE;
-        }
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = state->frameNumber == 0 ? 0.0f : std::min(std::chrono::duration<float>(now - state->lastFrameTime).count(), 0.1f);
+        state->lastFrameTime = now;
+        state->elapsedTime += dt;
+
+        state->device.beginFrame(state->frameNumber);
         state->renderGraph.Reset({ state->frameNumber, extent, extent });
 
         nri::RGTexture offscreenColor = state->renderGraph.CreateTexture("TriangleColor", {
             .Size = nri::RGSize::RenderResolution,
-            .Format = NRI_FORMAT_SURFACE,
+            .Format = NRI_FORMAT_R16G16B16A16_SFLOAT,
             .Usage = NRI_TEXTURE_USAGE_COLOR_ATTACHMENT
         });
 
-        const float timeSec = static_cast<float>(state->frameNumber) * 0.03f;
+        const float timeSec = state->elapsedTime;
+        const float aspectRatio = extent.height > 0 ? static_cast<float>(extent.width) / static_cast<float>(extent.height) : 1.0f;
         state->renderGraph.AddPass("DrawTriangle", nri::RGPassFlags::Raster,
             [&](nri::RGBuilder& b)
             {
-                b.ColorTarget(offscreenColor, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_STORE, { 0.08f, 0.10f, 0.14f, 1.0f });
+                b.ColorTarget(offscreenColor, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_STORE, { 0.015f, 0.020f, 0.032f, 1.0f });
                 b.SetRenderArea(extent, nri::RGViewport::FlippedY);
             },
-            [state, timeSec](nri::RGPassContext& ctx)
+            [state, timeSec, aspectRatio](nri::RGPassContext& ctx)
             {
                 nri::CommandBuffer& cmd = ctx.Cmd();
                 cmd.bindPipeline(NRI_PIPELINE_BIND_POINT_GRAPHICS, state->trianglePipeline);
-                struct { float t; } pc{ timeSec };
+                struct { float t; float aspect; } pc{ timeSec, aspectRatio };
                 cmd.pushData(&pc, sizeof(pc));
                 cmd.draw(3, 1, 0, 0);
             });
 
+        // Pass 2 genuinely samples Pass 1's transient offscreen texture and blits it onto the sRGB swapchain.
         state->renderGraph.AddPass("PresentTriangle", nri::RGPassFlags::Raster,
             [&](nri::RGBuilder& b)
             {
                 b.Read(offscreenColor, nri::RGTextureAccess::Sampled);
-                b.SwapchainTarget(state->swapchain, imageIndex, NRI_LOAD_OP_CLEAR, NRI_STORE_OP_STORE, { 0.08f, 0.10f, 0.14f, 1.0f });
+                b.SwapchainTarget(state->swapchain, imageIndex, NRI_LOAD_OP_DONT_CARE, NRI_STORE_OP_STORE);
                 b.SetRenderArea(extent, nri::RGViewport::FlippedY);
             },
-            [state, timeSec](nri::RGPassContext& ctx)
+            [state, offscreenColor](nri::RGPassContext& ctx)
             {
                 nri::CommandBuffer& cmd = ctx.Cmd();
-                cmd.bindPipeline(NRI_PIPELINE_BIND_POINT_GRAPHICS, state->trianglePipeline);
-                struct { float t; } pc{ timeSec };
+                cmd.bindPipeline(NRI_PIPELINE_BIND_POINT_GRAPHICS, state->presentPipeline);
+                struct { uint32_t imageSlot; } pc{ ctx.Slot(offscreenColor) + state->resourceHeap.getImageHeapIndexOffset() };
                 cmd.pushData(&pc, sizeof(pc));
                 cmd.draw(3, 1, 0, 0);
             });
@@ -388,22 +396,28 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
             state->device.waitIdle();
             state->renderGraph.ReleaseResources();
         }
+        state->presentPipeline.reset();
         state->trianglePipeline.reset();
         state->compiler.reset();
         state->samplerHeap.reset();
         state->resourceHeap.reset();
         state->swapchain.reset();
         state->device.reset();
-        if (state->window)
-            SDL_DestroyWindow(state->window);
+        state->window.Destroy();
 
-        const bool hadFailure = state->failed || result == SDL_APP_FAILURE || g_validationErrors > 0;
+        const int errors = g_validationErrors.load(std::memory_order_relaxed);
+        const bool hadFailure = state->failed || result == SDL_APP_FAILURE || errors > 0;
         delete state;
         if (hadFailure)
         {
-            std::fprintf(stderr, "[RenderGraphTriangle] Failed with %d validation/NRI errors\n", g_validationErrors);
+            std::fprintf(stderr, "[RenderGraphTriangle] Failed with %d validation/NRI errors\n", errors);
             return;
         }
+    }
+    else if (result == SDL_APP_FAILURE)
+    {
+        std::fprintf(stderr, "[RenderGraphTriangle] Failed during initialization.\n");
+        return;
     }
     std::printf("[RenderGraphTriangle] Clean exit.\n");
 }

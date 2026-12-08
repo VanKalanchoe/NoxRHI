@@ -2,7 +2,7 @@
 // Small math for the examples. Matrices are column-major (four float4 columns), the same memory the shaders read as `Mat4`
 // (nox_gpu.slang), which multiplies with explicit columns -- no matrix-layout setting can change what they mean on either API.
 //
-// Conventions shared by every example on both APIs:
+// Conventions shared by every example across Vulkan, D3D12, and Metal:
 //   right-handed world, the camera looks down -Z;
 //   reverse-Z: depth 1 at the near plane, 0 at infinity (clear depth to 0, compare GREATER) -- as the Nox engine does;
 //   NDC +Y is up (NoxRHI flips the Vulkan viewport to match D3D12's).
@@ -45,8 +45,26 @@ namespace nox
             return m;
         }
 
-        float& At(int row, int column) { return (&c[column].x)[row]; }
-        float At(int row, int column) const { return (&c[column].x)[row]; }
+        float& At(int row, int column)
+        {
+            switch (row)
+            {
+            case 0: return c[column].x;
+            case 1: return c[column].y;
+            case 2: return c[column].z;
+            default: return c[column].w;
+            }
+        }
+        float At(int row, int column) const
+        {
+            switch (row)
+            {
+            case 0: return c[column].x;
+            case 1: return c[column].y;
+            case 2: return c[column].z;
+            default: return c[column].w;
+            }
+        }
     };
 
     inline Mat4 operator*(const Mat4& a, const Mat4& b)
@@ -121,7 +139,7 @@ namespace nox
         return m;
     }
 
-    // The six planes (inward normals, xyz, and distance in w) of a view-projection's frustum, for culling in a shader; the far plane
+    // Five planes (inward normals, xyz, and distance in w) of a view-projection's frustum, for culling in a shader; the far plane
     // is left out (infinite).
     inline void FrustumPlanes(const Mat4& viewProj, Float4 planes[5])
     {
@@ -136,7 +154,10 @@ namespace nox
         for (int i = 0; i < 5; ++i)
         {
             const float length = std::sqrt(planes[i].x * planes[i].x + planes[i].y * planes[i].y + planes[i].z * planes[i].z);
-            planes[i] = { planes[i].x / length, planes[i].y / length, planes[i].z / length, planes[i].w / length };
+            if (length > 1e-8f)
+                planes[i] = { planes[i].x / length, planes[i].y / length, planes[i].z / length, planes[i].w / length };
+            else
+                planes[i] = { 0.0f, 0.0f, 0.0f, 1.0f };
         }
     }
 }

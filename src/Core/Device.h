@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <memory>
 #include <span>
 #include <vector>
@@ -91,17 +92,26 @@ namespace NRI
         // Timeline-safe deferred deletion support
         virtual QueueTimelineValues getSubmittedTimelineValues() const { return {}; }
         virtual QueueTimelineValues getCompletedTimelineValues() const { return {}; }
-        virtual bool isShuttingDown() const { return m_shuttingDown; }
+        virtual bool isShuttingDown() const { return m_shuttingDown.load(std::memory_order_acquire); }
 
         template <typename Fn>
         void enqueueDeferredDeletion(Fn&& fn)
         {
-            if (m_shuttingDown)
+            // Destroy immediately during device shutdown or when invoked from inside
+            // deferred collection itself (prevents double-deferral on backends like Metal).
+            if (isShuttingDown() || DeferredDeletionQueue::isCollectingOnCurrentThread())
             {
                 fn();
                 return;
             }
-            m_deletionQueue.enqueue(getSubmittedTimelineValues(), std::forward<Fn>(fn));
+            m_deletionQueue.enqueue(std::forward<Fn>(fn));
+        }
+
+        // Stamps deletions queued during the current frame/recording with the latest
+        // submitted queue timeline values so they retire only after that submission finishes.
+        void stampPendingDeletions()
+        {
+            m_deletionQueue.stampPending(getSubmittedTimelineValues());
         }
 
         void collectDeferredDeletions()
@@ -118,6 +128,6 @@ namespace NRI
 
     protected:
         DeferredDeletionQueue m_deletionQueue;
-        bool m_shuttingDown = false;
+        std::atomic<bool> m_shuttingDown{ false };
     };
 }

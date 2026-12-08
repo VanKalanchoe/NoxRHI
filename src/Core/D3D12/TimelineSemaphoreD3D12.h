@@ -1,4 +1,5 @@
 #pragma once
+#include <mutex>
 #include "D3D12Common.h"
 #include "../TimelineSemaphore.h"
 
@@ -21,5 +22,6 @@ namespace NRI
         DeviceD3D12& m_deviceD3D12;
         ComPtr<ID3D12Fence> m_fence;
         HANDLE m_event = nullptr;
+        mutable std::mutex m_waitMutex;
     };
 }

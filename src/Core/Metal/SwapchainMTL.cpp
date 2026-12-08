@@ -35,21 +35,26 @@ namespace NRI
                     obj = view;
             }
 
-            // Support NSView* by ensuring it is layer-backed with a CAMetalLayer.
+            // Support NSView* by ensuring it is layer-hosting with a CAMetalLayer.
+            // AppKit requires setLayer: BEFORE setWantsLayer:YES to create a layer-hosting view; calling setWantsLayer:YES
+            // first makes a layer-backed view whose default CALayer can override the layer on resize.
             SEL setWantsLayerSel = sel_registerName("setWantsLayer:");
             SEL layerSel = sel_registerName("layer");
             SEL setLayerSel = sel_registerName("setLayer:");
             if (respondsTo(obj, sel_registerName("respondsToSelector:"), setWantsLayerSel) &&
                 respondsTo(obj, sel_registerName("respondsToSelector:"), layerSel))
             {
-                reinterpret_cast<void(*)(id, SEL, BOOL)>(objc_msgSend)(obj, setWantsLayerSel, YES);
                 id existingLayer = reinterpret_cast<id(*)(id, SEL)>(objc_msgSend)(obj, layerSel);
                 if (existingLayer && metalLayerCls && isKindOf(existingLayer, sel_registerName("isKindOfClass:"), metalLayerCls))
+                {
+                    reinterpret_cast<void(*)(id, SEL, BOOL)>(objc_msgSend)(obj, setWantsLayerSel, YES);
                     return reinterpret_cast<CA::MetalLayer*>(existingLayer);
+                }
                 if (metalLayerCls)
                 {
                     id newLayer = reinterpret_cast<id(*)(Class, SEL)>(objc_msgSend)(metalLayerCls, sel_registerName("layer"));
                     reinterpret_cast<void(*)(id, SEL, id)>(objc_msgSend)(obj, setLayerSel, newLayer);
+                    reinterpret_cast<void(*)(id, SEL, BOOL)>(objc_msgSend)(obj, setWantsLayerSel, YES);
                     return reinterpret_cast<CA::MetalLayer*>(newLayer);
                 }
             }
