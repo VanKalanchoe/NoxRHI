@@ -311,11 +311,15 @@ last shader when it bound the same pipeline as before. Code that records its own
   colour attachment of the rendering in progress, whatever the pipeline state -- what a load-op clear does, for part of the target
   (`vkCmdClearAttachments` / `ClearRenderTargetView` with rects). NoxUI's partial redraw of its UI cache uses it.
 
-- **A pipeline that did not build:** a pipeline built on the thread pool (Vulkan, Metal) reports a failed build late -- a game shipped
-  without the shader compiler whose cache lacks a binary, a shader that does not compile. Binding it records nothing; the draws,
-  dispatches and ray traces after it on that command buffer are skipped until the next bind, and the failure is logged once (as Unreal
-  skips a draw whose pipeline state could not be created). `pipeline.hasFailed()` (`nriPipelineHasFailed`) lets a pass with a
-  fallback take it -- it never waits (false while the build still runs), so it can be asked every frame; its shader group queries answer like an empty pipeline's. `tests/PipelineFailure` checks it without a GPU.
+- **A pipeline that did not build:** on every backend a pipeline that does not build is still created -- a game shipped without the
+  shader compiler whose cache lacks a binary, a shader that does not compile. D3D12 and the synchronous Vulkan / Metal builds (ray
+  tracing, `buildNow`) fail at `createPipeline`; a build on the thread pool (Vulkan, Metal) fails later. Either way the error is logged
+  once, binding it records nothing, and the draws, dispatches and ray traces after it on that command buffer are skipped until the next
+  bind (as Unreal skips a draw whose pipeline state could not be created). `pipeline.hasFailed()` (`nriPipelineHasFailed`) lets a pass
+  with a fallback take it -- it never waits (false while a pool build still runs), so it can be asked every frame; `pipeline.error()`
+  (`nriGetPipelineError`) says why, and `pipeline.requireBuilt()` throws with it for a tool or test that cannot go on without it. Its
+  shader group queries answer like an empty pipeline's. Only a hot reload (`forceCompile`) still fails the create, so the caller keeps
+  the pipeline that works. `tests/PipelineFailure` checks it without a GPU.
 
 ### Debugging a GPU crash (`ErrorDeviceLost`, device removed)
 

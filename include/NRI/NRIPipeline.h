@@ -59,12 +59,17 @@ typedef struct NriPipelineDesc
     uint32_t maxAttributeSize;
 } NriPipelineDesc;
 
+// A pipeline that does not build is still created (NRI_SUCCESS) on every backend: nriPipelineHasFailed says so, the error is logged once
+// and binding it skips its work -- a game missing one shader binary keeps running without that pass. Only a hot reload (forceCompile)
+// returns the error instead (NRI_ERROR_INTERNAL, nriGetLastError), so the caller keeps the pipeline that works.
 NRI_API NriResult NRI_CALL nriCreatePipeline(NriDevice device, const NriPipelineDesc* desc, NriShaderCompiler compiler, NriPipeline* outPipeline);
 NRI_API void NRI_CALL nriDestroyPipeline(NriPipeline pipeline);
 // True once the pipeline's build has finished and failed. Never waits: false while a build is still running on the pool, so a renderer
 // can ask it every frame to take a pass's fallback without stalling. Binding a pipeline that did not build records nothing, and the
 // draws, dispatches and ray traces after it on that command buffer are skipped until the next bind (reported once in the log).
 NRI_API bool NRI_CALL nriPipelineHasFailed(NriPipeline pipeline);
+// Why the pipeline did not build, or "" (also while a build still runs). The text lives as long as the pipeline.
+NRI_API const char* NRI_CALL nriGetPipelineError(NriPipeline pipeline);
 
 // Timeline Semaphore
 NRI_API NriResult NRI_CALL nriCreateTimelineSemaphore(NriDevice device, uint64_t initialValue, NriTimelineSemaphore* outSemaphore);

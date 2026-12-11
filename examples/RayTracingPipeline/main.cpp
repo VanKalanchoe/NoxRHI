@@ -195,6 +195,7 @@ public:
             .maxAttributeSize = 8 }; // the triangle barycentrics
         m_RayTracing = host.device.createPipeline(desc, host.compiler.handle());
         host.device.finishPipelineBuilds();
+        m_RayTracing.requireBuilt();
         BakeShaderTable(host);
 
         m_Present = host.Graphics("present.slang", "vsFullscreen", "psPresent");

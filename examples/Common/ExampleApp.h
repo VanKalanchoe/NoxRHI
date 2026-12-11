@@ -162,6 +162,7 @@ namespace nox
             nri::Pipeline p = device.createPipeline({ .type = NRI_PIPELINE_COMPUTE, .shaders = { { NRI_SHADER_STAGE_COMPUTE, entry, ShaderPath(file) } },
                                                       .buildNow = true }, compiler.handle());
             device.finishPipelineBuilds();
+            p.requireBuilt();
             return p;
         }
 
@@ -172,6 +173,7 @@ namespace nox
                                                       .shaders = { { NRI_SHADER_STAGE_VERTEX, vertex, ShaderPath(file) }, { NRI_SHADER_STAGE_FRAGMENT, fragment, ShaderPath(file) } },
                                                       .colorFormats = std::move(colorFormats), .buildNow = true }, compiler.handle());
             device.finishPipelineBuilds();
+            p.requireBuilt();
             return p;
         }
 
@@ -185,6 +187,7 @@ namespace nox
             desc.shaders.push_back({ NRI_SHADER_STAGE_FRAGMENT, fragment, ShaderPath(file) });
             nri::Pipeline p = device.createPipeline(desc, compiler.handle());
             device.finishPipelineBuilds();
+            p.requireBuilt();
             return p;
         }
 

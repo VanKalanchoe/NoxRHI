@@ -484,8 +484,16 @@ namespace nri
         NriPipeline release() { return std::exchange(m_handle, nullptr); }
         NriPipeline handle() const { return m_handle; }
         explicit operator bool() const { return m_handle != nullptr; }
-        // Did not build (nriPipelineHasFailed): a pass with a fallback checks it, the others have their work skipped.
+        // Did not build (nriPipelineHasFailed; never waits): a pass with a fallback checks it, the others have their work skipped.
         bool hasFailed() const { return m_handle != nullptr && nriPipelineHasFailed(m_handle); }
+        // Why it did not build, or empty (nriGetPipelineError).
+        std::string error() const { return m_handle != nullptr ? std::string(nriGetPipelineError(m_handle)) : std::string(); }
+        // For a tool or a test that cannot run without it: throws with the error when it did not build.
+        void requireBuilt() const
+        {
+            if (hasFailed())
+                throw std::runtime_error(error());
+        }
 
     private:
         NriPipeline m_handle = nullptr;

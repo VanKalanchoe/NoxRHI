@@ -2,6 +2,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <string>
 #include "Device.h"
 #include "../Extensions/ShaderCompiler/ShaderCompiler.h"
 #include "../Extensions/Imgui/ImguiExtension.h"
@@ -33,6 +34,8 @@ struct NriPipeline_T
     std::shared_ptr<NRI::Device> device;
     std::shared_ptr<NRI::Pipeline> impl;
     std::atomic<bool> failureLogged{ false }; // (a pipeline that did not build is reported once, not at every bind)
+    std::once_flag errorOnce;                 // nriGetPipelineError: the error text, read once
+    std::string errorText;
 };
 
 struct NriCommandAllocator_T

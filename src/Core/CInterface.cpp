@@ -165,6 +165,18 @@ namespace
         return false;
     }
 
+    // A pipeline whose create failed (a shader without a cached binary and no compiler, a shader that does not compile): the same
+    // object a pool build that failed leaves, so every backend reports it the same way -- created, hasFailed() true, its work skipped.
+    class FailedPipeline final : public NRI::Pipeline
+    {
+    public:
+        explicit FailedPipeline(std::string error) : m_error(error.empty() ? std::string("the build failed") : std::move(error)) {}
+        std::string buildError() const override { return m_error; }
+        bool buildFailed() const override { return true; }
+    private:
+        std::string m_error;
+    };
+
     NriResult translateException(const std::exception& e)
     {
         NRI::SetLastError(e.what());
@@ -1678,7 +1690,28 @@ NriResult NRI_CALL nriCreatePipeline(NriDevice device, const NriPipelineDesc* de
     }
     catch (const std::exception& e)
     {
-        return translateException(e);
+        // A hot reload (forceCompile) reports the error, so the caller keeps the pipeline that works. Any other create gives back a
+        // pipeline that did not build, as a pool build that fails does (Vulkan / Metal): D3D12 and the builds made here (ray tracing,
+        // buildNow) used to throw out of the renderer's start-up instead -- the packaged game's crash on 2026-12-11.
+        if (desc->forceCompile)
+            return translateException(e);
+        NRI::SetLastError(e.what());
+        NRI_LOG_ERROR("A pipeline failed to build (its work is skipped): {}", e.what());
+        if (const NRI::ExceptionObserver observer = NRI::g_exceptionObserver.load())
+            observer(e); // (a device lost during the build is still reported)
+        try
+        {
+            auto pipeline = std::make_unique<NriPipeline_T>();
+            pipeline->device = device->impl;
+            pipeline->impl = std::make_shared<FailedPipeline>(e.what());
+            pipeline->failureLogged.store(true); // (logged just now)
+            *outPipeline = pipeline.release();
+            return NRI_SUCCESS;
+        }
+        catch (const std::exception&)
+        {
+            return NRI_ERROR_OUT_OF_MEMORY;
+        }
     }
 }
 
@@ -1690,6 +1723,14 @@ void NRI_CALL nriDestroyPipeline(NriPipeline pipeline)
 bool NRI_CALL nriPipelineHasFailed(NriPipeline pipeline)
 {
     return pipeline && pipeline->impl && pipeline->impl->buildFailed();
+}
+
+const char* NRI_CALL nriGetPipelineError(NriPipeline pipeline)
+{
+    if (!nriPipelineHasFailed(pipeline))
+        return "";
+    std::call_once(pipeline->errorOnce, [pipeline] { pipeline->errorText = pipeline->impl->buildError(); });
+    return pipeline->errorText.c_str();
 }
 
 NriResult NRI_CALL nriCreateTimelineSemaphore(NriDevice device, uint64_t initialValue, NriTimelineSemaphore* outSemaphore)

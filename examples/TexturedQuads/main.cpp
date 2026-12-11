@@ -376,6 +376,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv)
             .buildNow = true
         }, state->compiler.handle());
         state->device.finishPipelineBuilds();
+        state->quadPipeline.requireBuilt();
 
         state->renderGraph.SetLogCallback(onRgLog);
         state->renderGraph.SetValidationEnabled(kEnableValidation);

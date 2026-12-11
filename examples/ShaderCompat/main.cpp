@@ -284,6 +284,7 @@ namespace
                     .buildNow = true
                 }, m_Compiler.handle());
                 m_Device.finishPipelineBuilds();
+                pipeline.requireBuilt(); // (a pipeline that did not build is created; its error is the result)
                 return &m_Pipelines.emplace(entry, std::move(pipeline)).first->second;
             }
             catch (const std::exception& e)
@@ -613,6 +614,7 @@ namespace
                     desc.shaders = { { NRI_SHADER_STAGE_VERTEX, "vsGfx", m_ShaderPath }, { NRI_SHADER_STAGE_FRAGMENT, fragment, m_ShaderPath } };
                 nri::Pipeline pipeline = m_Device.createPipeline(desc, m_Compiler.handle());
                 m_Device.finishPipelineBuilds();
+                pipeline.requireBuilt(); // (a pipeline that did not build is created; its error is the result)
                 return &m_Pipelines.emplace(key, std::move(pipeline)).first->second;
             }
             catch (const std::exception& e)
