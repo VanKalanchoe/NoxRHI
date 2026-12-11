@@ -250,6 +250,7 @@ NriResult NRI_CALL nriCreateDevice(const NriDeviceDesc* desc, NriDevice* outDevi
         init.enableValidation = desc->enableValidation;
         init.enableStreamline = desc->enableStreamline;
         init.streamlineAppId = desc->streamlineAppId;
+        init.streamlineVerboseLog = desc->streamlineVerboseLog;
         if (desc->streamlineProjectId && desc->streamlineProjectId[0] != '\0')
             init.streamlineProjectId = desc->streamlineProjectId;
         if (desc->shaderCacheDir && desc->shaderCacheDir[0] != '\0')

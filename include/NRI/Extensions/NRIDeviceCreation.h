@@ -36,6 +36,7 @@ typedef struct NriDeviceDesc
     bool enableStreamline;          // Initialize NVIDIA Streamline (manual hooking before device creation)
     uint32_t streamlineAppId;       // Optional Streamline App ID (0 uses default)
     const char* streamlineProjectId;// Optional Streamline Project GUID (NULL uses default)
+    bool streamlineVerboseLog;      // Streamline's and NGX's verbose lines through logCallback (about 1,000 at start-up; false: warnings and errors)
 } NriDeviceDesc;
 
 NRI_API NriResult NRI_CALL nriCreateDevice(const NriDeviceDesc* desc, NriDevice* outDevice);

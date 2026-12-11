@@ -57,6 +57,7 @@ namespace nri
         bool enableStreamline = false;
         uint32_t streamlineAppId = 0;
         std::string streamlineProjectId;
+        bool streamlineVerboseLog = false; // Streamline's and NGX's verbose lines (about 1,000 at start-up); off: warnings and errors
     };
 
     inline Device createDevice(const DeviceDesc& desc)
@@ -82,7 +83,8 @@ namespace nri
             .logUserData = desc.logUserData,
             .enableStreamline = desc.enableStreamline,
             .streamlineAppId = desc.streamlineAppId,
-            .streamlineProjectId = desc.streamlineProjectId.empty() ? nullptr : desc.streamlineProjectId.c_str()
+            .streamlineProjectId = desc.streamlineProjectId.empty() ? nullptr : desc.streamlineProjectId.c_str(),
+            .streamlineVerboseLog = desc.streamlineVerboseLog
         };
         NriDevice dev = nullptr;
         checkResult(nriCreateDevice(&cDesc, &dev), "nriCreateDevice");

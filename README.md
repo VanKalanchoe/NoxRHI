@@ -46,6 +46,8 @@ Public headers expose **zero** backend SDK headers (`<vulkan/...>`, `<d3d12.h>`)
 | **NVIDIA Streamline SDK** | `v2.14.1` | DLSS Super Resolution & Ray Reconstruction (`NRI_ENABLE_STREAMLINE=ON`) | Private (`NoxRHI::Core`, delay-loaded `sl.interposer.dll`) | [NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) |
 | **NVIDIA NRD** (+ **NRI**) | `v4.17.3` (`NRI v179`) | Real-time denoising: SIGMA / REBLUR / RELAX (`NRI_ENABLE_NRD=ON`) | Private (`NoxRHI::Core`, delay-loaded `NRD.dll` + `NRI.dll`) | [NVIDIA-RTX/NRD](https://github.com/NVIDIA-RTX/NRD) |
 
+> **Streamline at start-up:** NoxRHI requests DLSS and DLSS-RR only. Streamline loads every `sl.*.dll` next to the program and NGX validates every `nvngx_*.dll` there when the device is created, so a program should not ship the others (`NOXRHI_STREAMLINE_UNUSED_DLLS` in CMake lists them; the examples' copy step leaves them out). `DeviceDesc::streamlineVerboseLog` (off by default) passes Streamline's and NGX's verbose lines -- about 1,000 at start-up -- to the log callback; off, only warnings and errors.
+
 > **D3D12 Shader Compilation Note:** Compiling Slang shaders to DXIL (`--d3d12`) at runtime uses `dxcompiler.dll` / `dxil.dll` (from the Windows SDK or Vulkan SDK on `PATH` / beside the executable).
 
 ---

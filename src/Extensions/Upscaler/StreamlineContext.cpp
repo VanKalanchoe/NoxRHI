@@ -290,7 +290,8 @@ namespace NRI
 
         sl::Preferences pref{};
         pref.showConsole = false;
-        pref.logLevel = sl::LogLevel::eVerbose;
+        // Verbose writes about 1,000 lines at start-up (NGX's feature scan), which costs time in a console; on request only.
+        pref.logLevel = desc.streamlineVerboseLog ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
         pref.pathsToPlugins = nullptr;
         pref.numPathsToPlugins = 0;
         pref.applicationId = desc.streamlineAppId != 0 ? desc.streamlineAppId : kDefaultStreamlineAppId;

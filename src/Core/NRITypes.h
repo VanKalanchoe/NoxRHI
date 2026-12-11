@@ -46,6 +46,7 @@ namespace NRI
         bool enableStreamline = false;
         uint32_t streamlineAppId = 0;
         std::string streamlineProjectId;
+        bool streamlineVerboseLog = false;
     };
 
     struct Extent2D

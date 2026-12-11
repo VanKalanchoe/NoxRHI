@@ -88,6 +88,12 @@ set(NOXRHI_METAL_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/metal-cpp" CACHE P
 set(NOXRHI_METAL_IRCONVERTER_DIR "/usr/local" CACHE PATH "Path to Apple Metal Shader Converter (libmetalirconverter)")
 set(NOXRHI_SLANG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/slang" CACHE PATH "Path to Slang SDK")
 set(NOXRHI_STREAMLINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/Streamline" CACHE PATH "Path to NVIDIA Streamline SDK")
+# Streamline's binaries NoxRHI never loads (it requests DLSS and DLSS-RR only). A program that copies the SDK's bin folder should
+# leave these out (or delete them): Streamline loads each sl.*.dll it finds and NGX validates each nvngx_*.dll, about 0.3 s together.
+set(NOXRHI_STREAMLINE_UNUSED_DLLS
+    sl.deepdvc.dll sl.directsr.dll sl.dlss_g.dll sl.nis.dll sl.reflex.dll sl.nvperf.dll nvngx_dlssg.dll nvngx_deepdvc.dll
+    CACHE INTERNAL "Streamline DLLs NoxRHI does not load")
+set(NOXRHI_STREAMLINE_UNUSED_DLLS_REGEX "(sl\\.(deepdvc|directsr|dlss_g|nis|reflex|nvperf)|nvngx_(dlssg|deepdvc))\\.dll$")
 set(NOXRHI_NRD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/NRD" CACHE PATH "Path to NVIDIA NRD SDK")
 
 if(WIN32 AND NRI_ENABLE_D3D12)
@@ -362,6 +368,11 @@ if(NRI_BUILD_EXAMPLES)
                 # Exclude NVIDIA Nsight Perf SDK binary (covered by separate proprietary SDK license).
                 list(FILTER STREAMLINE_DEBUG_DLLS EXCLUDE REGEX "sl\\.nvperf\\.dll$")
                 list(FILTER STREAMLINE_RELEASE_DLLS EXCLUDE REGEX "sl\\.nvperf\\.dll$")
+                # Only what NoxRHI loads (DLSS, DLSS-RR, and sl.common / sl.pcl, which Streamline always loads): Streamline maps
+                # every sl.*.dll next to the program and NGX validates every nvngx_*.dll there at device creation, so the others
+                # (frame generation, Reflex, NIS, DeepDVC, DirectSR) only cost start-up time.
+                list(FILTER STREAMLINE_DEBUG_DLLS EXCLUDE REGEX "${NOXRHI_STREAMLINE_UNUSED_DLLS_REGEX}")
+                list(FILTER STREAMLINE_RELEASE_DLLS EXCLUDE REGEX "${NOXRHI_STREAMLINE_UNUSED_DLLS_REGEX}")
                 foreach(SL_DLL ${STREAMLINE_DEBUG_DLLS})
                     add_custom_command(TARGET ${target_name} POST_BUILD
                         COMMAND ${CMAKE_COMMAND} -E $<$<CONFIG:Debug>:copy_if_different>$<$<NOT:$<CONFIG:Debug>>:true>
