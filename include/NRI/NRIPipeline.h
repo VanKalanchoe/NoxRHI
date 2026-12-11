@@ -61,6 +61,9 @@ typedef struct NriPipelineDesc
 
 NRI_API NriResult NRI_CALL nriCreatePipeline(NriDevice device, const NriPipelineDesc* desc, NriShaderCompiler compiler, NriPipeline* outPipeline);
 NRI_API void NRI_CALL nriDestroyPipeline(NriPipeline pipeline);
+// True when the pipeline did not build (waits for a build still running on the pool). Binding such a pipeline records nothing, and the
+// draws, dispatches and ray traces after it on that command buffer are skipped until the next bind (reported once in the log).
+NRI_API bool NRI_CALL nriPipelineHasFailed(NriPipeline pipeline);
 
 // Timeline Semaphore
 NRI_API NriResult NRI_CALL nriCreateTimelineSemaphore(NriDevice device, uint64_t initialValue, NriTimelineSemaphore* outSemaphore);

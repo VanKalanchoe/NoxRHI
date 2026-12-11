@@ -344,6 +344,13 @@ if(NRI_BUILD_EXAMPLES)
         add_test(NAME HeadlessNone COMMAND HeadlessNone)
     endif()
 
+    # A pipeline that did not build: bound, its work skipped, its failure reported (no GPU; the C interface with a counting command buffer).
+    add_executable(PipelineFailureTest tests/PipelineFailure/main.cpp)
+    target_link_libraries(PipelineFailureTest PRIVATE NoxRHI::Core)
+    target_include_directories(PipelineFailureTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/Core")
+    noxrhi_copy_core_dll(PipelineFailureTest)
+    add_test(NAME PipelineFailure COMMAND PipelineFailureTest)
+
     if(_NRI_HAS_GPU_BACKEND)
     find_package(SDL3 CONFIG QUIET)
 

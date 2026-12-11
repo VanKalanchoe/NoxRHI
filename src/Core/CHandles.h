@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include "Device.h"
@@ -31,6 +32,7 @@ struct NriPipeline_T
 {
     std::shared_ptr<NRI::Device> device;
     std::shared_ptr<NRI::Pipeline> impl;
+    std::atomic<bool> failureLogged{ false }; // (a pipeline that did not build is reported once, not at every bind)
 };
 
 struct NriCommandAllocator_T
@@ -44,6 +46,9 @@ struct NriCommandBuffer_T
     std::shared_ptr<NRI::Device> device;
     std::shared_ptr<NRI::CommandAllocator> allocator;
     std::shared_ptr<NRI::CommandBuffer> impl;
+    // The pipeline bound last did not build (nriCmdBindPipeline): the draws, dispatches and ray traces until the next bind are
+    // skipped, like Unreal skips a draw whose pipeline state could not be created.
+    bool skipWork = false;
 };
 
 struct NriTexture_T

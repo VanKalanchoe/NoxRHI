@@ -54,5 +54,9 @@ namespace NRI
         virtual const std::vector<uint32_t>& getMissShaderGroupIndices() const { static const std::vector<uint32_t> empty; return empty; }
         virtual const std::vector<uint32_t>& getHitShaderGroupIndices() const { static const std::vector<uint32_t> empty; return empty; }
         virtual const std::vector<uint32_t>& getCallableShaderGroupIndices() const { static const std::vector<uint32_t> empty; return empty; }
+        // Why the pipeline did not build, or empty when it built (waits for a build still running on the pool). A pipeline built on the
+        // pool reports its failure late -- a packaged game whose shader cache lacks a binary and has no compiler (the user's crash);
+        // the C interface then skips the work recorded with it instead of throwing in the middle of a frame (nriCmdBindPipeline).
+        virtual std::string buildError() const { return {}; }
     };
 }

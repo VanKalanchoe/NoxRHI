@@ -58,6 +58,7 @@ namespace NRI
     private:
         void build(const PipelineDesc& desc, ShaderCompiler& compiler);
         void ensureBuilt() const;
+        std::string buildError() const override;
         // A stage's SPIR-V: its cached file, else the shader compiler (each source once, compileModuleOnce).
         std::vector<char> compileShader(const ShaderStageDesc& shaderDesc, ShaderCompiler& compiler, bool forceCompile);
 

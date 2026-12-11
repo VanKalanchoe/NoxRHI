@@ -311,6 +311,12 @@ last shader when it bound the same pipeline as before. Code that records its own
   colour attachment of the rendering in progress, whatever the pipeline state -- what a load-op clear does, for part of the target
   (`vkCmdClearAttachments` / `ClearRenderTargetView` with rects). NoxUI's partial redraw of its UI cache uses it.
 
+- **A pipeline that did not build:** a pipeline built on the thread pool (Vulkan, Metal) reports a failed build late -- a game shipped
+  without the shader compiler whose cache lacks a binary, a shader that does not compile. Binding it records nothing; the draws,
+  dispatches and ray traces after it on that command buffer are skipped until the next bind, and the failure is logged once (as Unreal
+  skips a draw whose pipeline state could not be created). `pipeline.hasFailed()` (`nriPipelineHasFailed`) lets a pass with a
+  fallback take it; its shader group queries answer like an empty pipeline's. `tests/PipelineFailure` checks it without a GPU.
+
 ### Debugging a GPU crash (`ErrorDeviceLost`, device removed)
 
 With validation on (a Debug build), or in any build with `NOXRHI_VK_DIAGNOSTICS=1` (Vulkan) / `NOXRHI_D3D12_DRED=1` (D3D12), a lost

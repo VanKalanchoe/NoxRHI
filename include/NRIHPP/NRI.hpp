@@ -484,6 +484,8 @@ namespace nri
         NriPipeline release() { return std::exchange(m_handle, nullptr); }
         NriPipeline handle() const { return m_handle; }
         explicit operator bool() const { return m_handle != nullptr; }
+        // Did not build (nriPipelineHasFailed): a pass with a fallback checks it, the others have their work skipped.
+        bool hasFailed() const { return m_handle != nullptr && nriPipelineHasFailed(m_handle); }
 
     private:
         NriPipeline m_handle = nullptr;

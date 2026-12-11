@@ -154,6 +154,17 @@ namespace
         return out;
     }
 
+    // Whether work may be recorded with this pipeline: false (reported once) when its build failed -- see nriCmdBindPipeline.
+    bool pipelineUsable(NriPipeline pipeline)
+    {
+        const std::string error = pipeline->impl->buildError();
+        if (error.empty())
+            return true;
+        if (!pipeline->failureLogged.exchange(true))
+            NRI_LOG_ERROR("A pipeline that did not build was bound: the draws, dispatches and ray traces recorded with it are skipped ({})", error);
+        return false;
+    }
+
     NriResult translateException(const std::exception& e)
     {
         NRI::SetLastError(e.what());
@@ -768,6 +779,7 @@ void NRI_CALL nriDestroyCommandBuffer(NriCommandBuffer commandBuffer)
 void NRI_CALL nriCmdBegin(NriCommandBuffer cmd, uint32_t index, bool oneTimeSubmit)
 {
     if (!cmd || !cmd->impl) return;
+    cmd->skipWork = false;
     try { cmd->impl->begin(index, oneTimeSubmit); }
     catch (const std::exception& e) { translateException(e); }
 }
@@ -834,7 +846,12 @@ void NRI_CALL nriCmdEndRendering(NriCommandBuffer cmd)
 
 void NRI_CALL nriCmdBindPipeline(NriCommandBuffer cmd, NriPipelineBindPoint bindPoint, NriPipeline pipeline)
 {
-    if (cmd && cmd->impl && pipeline && pipeline->impl)
+    if (!cmd || !cmd->impl || !pipeline || !pipeline->impl)
+        return;
+    // A pipeline whose build failed (a missing shader binary in a game shipped without the compiler, a shader that does not compile)
+    // is not bound and the work after it is skipped until the next bind: one pass is missing instead of the program ending.
+    cmd->skipWork = !pipelineUsable(pipeline);
+    if (!cmd->skipWork)
         cmd->impl->bindPipeline(static_cast<NRI::PipelineBindPoint>(bindPoint), *pipeline->impl);
 }
 
@@ -1040,45 +1057,45 @@ void NRI_CALL nriCmdBindIndexBuffer(NriCommandBuffer cmd, NriBuffer buffer, uint
 
 void NRI_CALL nriCmdDraw(NriCommandBuffer cmd, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
 {
-    if (cmd && cmd->impl) cmd->impl->draw(vertexCount, instanceCount, firstVertex, firstInstance);
+    if (cmd && cmd->impl && !cmd->skipWork) cmd->impl->draw(vertexCount, instanceCount, firstVertex, firstInstance);
 }
 
 void NRI_CALL nriCmdDrawIndexed(NriCommandBuffer cmd, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
 {
-    if (cmd && cmd->impl) cmd->impl->drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+    if (cmd && cmd->impl && !cmd->skipWork) cmd->impl->drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 
 void NRI_CALL nriCmdDispatch(NriCommandBuffer cmd, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
-    if (cmd && cmd->impl) cmd->impl->dispatch(groupCountX, groupCountY, groupCountZ);
+    if (cmd && cmd->impl && !cmd->skipWork) cmd->impl->dispatch(groupCountX, groupCountY, groupCountZ);
 }
 
 void NRI_CALL nriCmdDrawMeshTasks(NriCommandBuffer cmd, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
-    if (cmd && cmd->impl) cmd->impl->drawMeshTasks(groupCountX, groupCountY, groupCountZ);
+    if (cmd && cmd->impl && !cmd->skipWork) cmd->impl->drawMeshTasks(groupCountX, groupCountY, groupCountZ);
 }
 
 void NRI_CALL nriCmdDrawMeshTasksIndirect(NriCommandBuffer cmd, NriBuffer indirectBuffer, uint64_t offset, uint32_t drawCount, uint32_t stride)
 {
-    if (cmd && cmd->impl && indirectBuffer && indirectBuffer->impl)
+    if (cmd && cmd->impl && !cmd->skipWork && indirectBuffer && indirectBuffer->impl)
         cmd->impl->drawMeshTasksIndirect(*indirectBuffer->impl, offset, drawCount, stride);
 }
 
 void NRI_CALL nriCmdDrawMeshTasksIndirectAddress(NriCommandBuffer cmd, uint64_t indirectBufferDeviceAddress, uint64_t offset, uint32_t drawCount, uint32_t stride)
 {
-    if (cmd && cmd->impl)
+    if (cmd && cmd->impl && !cmd->skipWork)
         cmd->impl->drawMeshTasksIndirect(indirectBufferDeviceAddress, offset, drawCount, stride);
 }
 
 void NRI_CALL nriCmdDrawMeshTasksIndirectCount(NriCommandBuffer cmd, NriBuffer indirectBuffer, uint64_t offset, NriBuffer countBuffer, uint64_t countOffset, uint32_t maxDrawCount, uint32_t stride)
 {
-    if (cmd && cmd->impl && indirectBuffer && indirectBuffer->impl && countBuffer && countBuffer->impl)
+    if (cmd && cmd->impl && !cmd->skipWork && indirectBuffer && indirectBuffer->impl && countBuffer && countBuffer->impl)
         cmd->impl->drawMeshTasksIndirectCount(*indirectBuffer->impl, offset, *countBuffer->impl, countOffset, maxDrawCount, stride);
 }
 
 void NRI_CALL nriCmdDrawMeshTasksIndirectCountWithDrawId(NriCommandBuffer cmd, NriBuffer indirectBuffer, uint64_t offset, NriBuffer countBuffer, uint64_t countOffset, uint32_t maxDrawCount, uint32_t stride)
 {
-    if (cmd && cmd->impl && indirectBuffer && indirectBuffer->impl && countBuffer && countBuffer->impl)
+    if (cmd && cmd->impl && !cmd->skipWork && indirectBuffer && indirectBuffer->impl && countBuffer && countBuffer->impl)
         cmd->impl->drawMeshTasksIndirectCountWithDrawId(*indirectBuffer->impl, offset, *countBuffer->impl, countOffset, maxDrawCount, stride);
 }
 
@@ -1670,6 +1687,11 @@ void NRI_CALL nriDestroyPipeline(NriPipeline pipeline)
     deferredRelease(pipeline);
 }
 
+bool NRI_CALL nriPipelineHasFailed(NriPipeline pipeline)
+{
+    return pipeline && pipeline->impl && !pipeline->impl->buildError().empty();
+}
+
 NriResult NRI_CALL nriCreateTimelineSemaphore(NriDevice device, uint64_t initialValue, NriTimelineSemaphore* outSemaphore)
 {
     if (!device || !device->impl || !outSemaphore)
@@ -1835,7 +1857,7 @@ void NRI_CALL nriCmdTraceRays(NriCommandBuffer cmd,
                               const NriStridedDeviceAddressRegion* callable,
                               uint32_t width, uint32_t height, uint32_t depth)
 {
-    if (!cmd || !cmd->impl)
+    if (!cmd || !cmd->impl || cmd->skipWork)
         return;
     auto conv = [](const NriStridedDeviceAddressRegion* r) -> NRI::StridedDeviceAddressRegion
     {
@@ -1856,7 +1878,7 @@ uint32_t NRI_CALL nriGetDeviceShaderGroupBaseAlignment(NriDevice device)
 
 const uint8_t* NRI_CALL nriGetPipelineShaderGroupHandles(NriPipeline pipeline, uint32_t* outByteSize)
 {
-    if (!pipeline || !pipeline->impl)
+    if (!pipeline || !pipeline->impl || nriPipelineHasFailed(pipeline))
     {
         if (outByteSize) *outByteSize = 0;
         return nullptr;
@@ -1868,22 +1890,22 @@ const uint8_t* NRI_CALL nriGetPipelineShaderGroupHandles(NriPipeline pipeline, u
 
 uint32_t NRI_CALL nriGetPipelineShaderGroupHandleSize(NriPipeline pipeline)
 {
-    return pipeline && pipeline->impl ? pipeline->impl->getShaderGroupHandleSize() : 0;
+    return pipeline && pipeline->impl && !nriPipelineHasFailed(pipeline) ? pipeline->impl->getShaderGroupHandleSize() : 0;
 }
 
 uint32_t NRI_CALL nriGetPipelineShaderGroupBaseAlignment(NriPipeline pipeline)
 {
-    return pipeline && pipeline->impl ? pipeline->impl->getShaderGroupBaseAlignment() : 0;
+    return pipeline && pipeline->impl && !nriPipelineHasFailed(pipeline) ? pipeline->impl->getShaderGroupBaseAlignment() : 0;
 }
 
 uint32_t NRI_CALL nriGetPipelineRayGenGroupIndex(NriPipeline pipeline)
 {
-    return pipeline && pipeline->impl ? pipeline->impl->getRayGenShaderGroupIndex() : 0;
+    return pipeline && pipeline->impl && !nriPipelineHasFailed(pipeline) ? pipeline->impl->getRayGenShaderGroupIndex() : 0;
 }
 
 const uint32_t* NRI_CALL nriGetPipelineMissGroupIndices(NriPipeline pipeline, uint32_t* outCount)
 {
-    if (!pipeline || !pipeline->impl)
+    if (!pipeline || !pipeline->impl || nriPipelineHasFailed(pipeline))
     {
         if (outCount) *outCount = 0;
         return nullptr;
@@ -1895,7 +1917,7 @@ const uint32_t* NRI_CALL nriGetPipelineMissGroupIndices(NriPipeline pipeline, ui
 
 const uint32_t* NRI_CALL nriGetPipelineHitGroupIndices(NriPipeline pipeline, uint32_t* outCount)
 {
-    if (!pipeline || !pipeline->impl)
+    if (!pipeline || !pipeline->impl || nriPipelineHasFailed(pipeline))
     {
         if (outCount) *outCount = 0;
         return nullptr;
@@ -1907,7 +1929,7 @@ const uint32_t* NRI_CALL nriGetPipelineHitGroupIndices(NriPipeline pipeline, uin
 
 const uint32_t* NRI_CALL nriGetPipelineCallableGroupIndices(NriPipeline pipeline, uint32_t* outCount)
 {
-    if (!pipeline || !pipeline->impl)
+    if (!pipeline || !pipeline->impl || nriPipelineHasFailed(pipeline))
     {
         if (outCount) *outCount = 0;
         return nullptr;

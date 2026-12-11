@@ -67,6 +67,8 @@ jobs:
         run: |
           ./build/${{ matrix.config }}/HeadlessNone.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./build/${{ matrix.config }}/PipelineFailureTest.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./build/${{ matrix.config }}/HeadlessRender.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

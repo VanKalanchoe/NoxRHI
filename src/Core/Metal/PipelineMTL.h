@@ -39,6 +39,7 @@ namespace NRI
 
         bool isBuiltOnPool() const { return static_cast<bool>(m_async); }
         void ensureBuilt() const;
+        std::string buildError() const override;
 
         PipelineType getType() const { return m_type; }
         bool hasMeshShaders() const { ensureBuilt(); return m_hasMeshShaders; }
