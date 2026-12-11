@@ -58,5 +58,8 @@ namespace NRI
         // pool reports its failure late -- a packaged game whose shader cache lacks a binary and has no compiler (the user's crash);
         // the C interface then skips the work recorded with it instead of throwing in the middle of a frame (nriCmdBindPipeline).
         virtual std::string buildError() const { return {}; }
+        // True only once a build has finished and failed; never waits (false while it is still building). A renderer asks this every
+        // frame to take a fallback for a pass whose pipeline did not build, without stalling on builds still in flight.
+        virtual bool buildFailed() const { return false; }
     };
 }

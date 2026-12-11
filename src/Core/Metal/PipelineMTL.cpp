@@ -607,6 +607,14 @@ namespace NRI
         std::erase(s_pending, this);
     }
 
+    bool PipelineMTL::buildFailed() const
+    {
+        if (m_ready.load(std::memory_order_acquire) || !m_async)
+            return false;
+        std::lock_guard lock(m_async->Mutex);
+        return m_async->Done && m_async->Error != nullptr;
+    }
+
     std::string PipelineMTL::buildError() const
     {
         if (m_ready.load(std::memory_order_acquire) || !m_async)

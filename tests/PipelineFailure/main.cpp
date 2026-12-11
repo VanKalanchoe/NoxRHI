@@ -26,12 +26,14 @@ namespace
     class TestPipeline final : public NRI::Pipeline
     {
     public:
-        explicit TestPipeline(std::string error) : m_error(std::move(error)) {}
+        explicit TestPipeline(std::string error, bool building = false) : m_error(std::move(error)), m_building(building) {}
         std::string buildError() const override { return m_error; }
+        bool buildFailed() const override { return !m_building && !m_error.empty(); }
         const std::vector<uint8_t>& getShaderGroupHandles() const override { static const std::vector<uint8_t> handles(64, 1); return handles; }
         uint32_t getShaderGroupHandleSize() const override { return 32; }
     private:
         std::string m_error;
+        bool m_building = false;
     };
 
     class CountingCommandBuffer final : public NRI::CommandBuffer
@@ -127,6 +129,8 @@ int main()
 
     Check(!nriPipelineHasFailed(&good), "a pipeline that built has not failed");
     Check(nriPipelineHasFailed(&failed), "a pipeline whose build failed has failed");
+    NriPipeline_T building{ nullptr, std::make_shared<TestPipeline>("will fail", true) };
+    Check(!nriPipelineHasFailed(&building), "a pipeline still building has not failed yet (nriPipelineHasFailed does not wait)");
 
     nriCmdBegin(&cmd, 0, true);
     nriCmdBindPipeline(&cmd, NRI_PIPELINE_BIND_POINT_GRAPHICS, &good);

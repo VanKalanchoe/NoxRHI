@@ -1689,7 +1689,7 @@ void NRI_CALL nriDestroyPipeline(NriPipeline pipeline)
 
 bool NRI_CALL nriPipelineHasFailed(NriPipeline pipeline)
 {
-    return pipeline && pipeline->impl && !pipeline->impl->buildError().empty();
+    return pipeline && pipeline->impl && pipeline->impl->buildFailed();
 }
 
 NriResult NRI_CALL nriCreateTimelineSemaphore(NriDevice device, uint64_t initialValue, NriTimelineSemaphore* outSemaphore)

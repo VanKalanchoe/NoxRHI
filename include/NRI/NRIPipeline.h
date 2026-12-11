@@ -61,7 +61,8 @@ typedef struct NriPipelineDesc
 
 NRI_API NriResult NRI_CALL nriCreatePipeline(NriDevice device, const NriPipelineDesc* desc, NriShaderCompiler compiler, NriPipeline* outPipeline);
 NRI_API void NRI_CALL nriDestroyPipeline(NriPipeline pipeline);
-// True when the pipeline did not build (waits for a build still running on the pool). Binding such a pipeline records nothing, and the
+// True once the pipeline's build has finished and failed. Never waits: false while a build is still running on the pool, so a renderer
+// can ask it every frame to take a pass's fallback without stalling. Binding a pipeline that did not build records nothing, and the
 // draws, dispatches and ray traces after it on that command buffer are skipped until the next bind (reported once in the log).
 NRI_API bool NRI_CALL nriPipelineHasFailed(NriPipeline pipeline);
 
