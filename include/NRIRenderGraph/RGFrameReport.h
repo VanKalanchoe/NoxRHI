@@ -36,6 +36,7 @@ namespace nri
             uint32_t Chunk = 0;
             float RecordMs = 0.0f;
             uint32_t ExclusiveMask = 0;
+            bool AsyncCompute = false; // recorded on the async compute queue
             uint32_t FirstAccess = 0;
             uint32_t AccessCount = 0;
         };
@@ -51,6 +52,15 @@ namespace nri
             uint32_t LastPass = 0;
             uint32_t PhysicalId = RGInvalidIndex;
             uint64_t Bytes = 0;
+        };
+
+        // A cross-queue wait the GPU really performs: the submission that holds WaitPass waits on a timeline semaphore that the
+        // submission ending with SignalPass signals. Join = async compute -> graphics, otherwise graphics -> async compute (fork).
+        struct QueueWait
+        {
+            uint32_t SignalPass = RGInvalidIndex;
+            uint32_t WaitPass = RGInvalidIndex;
+            bool Join = false;
         };
 
         struct UnusedWrite
@@ -75,6 +85,7 @@ namespace nri
         bool ResetAllHistory = false;
         std::vector<std::string> ValidationMessages;
         std::vector<UnusedWrite> UnusedWrites;
+        std::vector<QueueWait> QueueWaits;
     };
 
     bool WriteRenderGraphDot(const RGFrameReport& report, const std::filesystem::path& path);

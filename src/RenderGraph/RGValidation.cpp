@@ -217,6 +217,48 @@ namespace nri
             }
         }
 
+        // The cross-queue waits, read from the submission units Execute() turned into timeline-semaphore waits and signals.
+        report.QueueWaits.clear();
+        {
+            auto firstOnQueue = [&](const SubmissionUnit& unit) {
+                for (uint32_t position = unit.Begin; position < unit.End; ++position)
+                {
+                    if (m_Passes[m_ExecutedScratch[position]].Queue == unit.Queue)
+                        return m_ExecutedScratch[position];
+                }
+                return RGInvalidIndex;
+            };
+            auto lastOnQueue = [&](const SubmissionUnit& unit) {
+                for (uint32_t position = unit.End; position > unit.Begin; --position)
+                {
+                    if (m_Passes[m_ExecutedScratch[position - 1]].Queue == unit.Queue)
+                        return m_ExecutedScratch[position - 1];
+                }
+                return RGInvalidIndex;
+            };
+            for (const SubmissionUnit& unit : m_Units)
+            {
+                if (unit.Queue == NRI_QUEUE_COMPUTE)
+                {
+                    for (const SubmissionUnit& signaller : m_Units)
+                    {
+                        if (signaller.Queue == NRI_QUEUE_GRAPHICS &&
+                            std::find(signaller.ForkBlocks.begin(), signaller.ForkBlocks.end(), unit.Block) != signaller.ForkBlocks.end())
+                            report.QueueWaits.push_back({ lastOnQueue(signaller), firstOnQueue(unit), false });
+                    }
+                    continue;
+                }
+                for (const uint32_t block : unit.JoinBlocks)
+                {
+                    for (const SubmissionUnit& signaller : m_Units)
+                    {
+                        if (signaller.Queue == NRI_QUEUE_COMPUTE && signaller.Block == block)
+                            report.QueueWaits.push_back({ lastOnQueue(signaller), firstOnQueue(unit), true });
+                    }
+                }
+            }
+        }
+
         report.Passes.clear();
         report.Accesses.clear();
         for (uint32_t index = 0; index < m_PassCount; ++index)
@@ -232,6 +274,7 @@ namespace nri
             entry.Chunk = pass.Chunk;
             entry.RecordMs = pass.Culled ? 0.0f : pass.RecordMs;
             entry.ExclusiveMask = pass.ExclusiveMask;
+            entry.AsyncCompute = !pass.Culled && pass.Queue == NRI_QUEUE_COMPUTE;
             entry.FirstAccess = static_cast<uint32_t>(report.Accesses.size());
             entry.AccessCount = static_cast<uint32_t>(pass.Accesses.size());
             for (const ResourceAccess& access : pass.Accesses)

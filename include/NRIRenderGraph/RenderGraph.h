@@ -331,6 +331,8 @@ namespace nri
             std::vector<uint32_t> JoinBlocks;
             std::vector<uint32_t> ForkBlocks;
             uint32_t Block = RGInvalidIndex;
+            uint32_t Begin = 0; // executed positions [Begin, End) this unit records
+            uint32_t End = 0;
         };
 
         struct alignas(64) ChunkScratch

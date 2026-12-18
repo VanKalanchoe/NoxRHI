@@ -1440,6 +1440,8 @@ namespace nri
             graphics.Queue = NRI_QUEUE_GRAPHICS;
             graphics.FirstChunk = static_cast<uint32_t>(m_Chunks.size());
             graphics.JoinBlocks = std::move(pendingJoins);
+            graphics.Begin = begin;
+            graphics.End = end;
             pendingJoins.clear();
             AddChunk(NRI_QUEUE_GRAPHICS, begin, end, targetMs);
             graphics.ChunkCount = static_cast<uint32_t>(m_Chunks.size()) - graphics.FirstChunk;
@@ -1458,6 +1460,8 @@ namespace nri
                 compute.Queue = NRI_QUEUE_COMPUTE;
                 compute.FirstChunk = static_cast<uint32_t>(m_Chunks.size());
                 compute.Block = block;
+                compute.Begin = m_AsyncBlocks[block].First;
+                compute.End = m_AsyncBlocks[block].End;
                 AddChunk(NRI_QUEUE_COMPUTE, m_AsyncBlocks[block].First, m_AsyncBlocks[block].End, targetMs);
                 compute.ChunkCount = static_cast<uint32_t>(m_Chunks.size()) - compute.FirstChunk;
                 m_Units.push_back(std::move(compute));

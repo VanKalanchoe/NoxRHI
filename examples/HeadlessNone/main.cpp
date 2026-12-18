@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include <NRIHPP/NRI.hpp>
 #include <NRIHPP/NRIExtensions.hpp>
@@ -183,6 +184,60 @@ int main()
             }
             std::printf("[HeadlessNone] OwnCommandBuffer: the flagged pass recorded alone (3 command buffers: A | B | C D).\n");
             renderGraph.SetParallelRecording(true);
+        }
+
+        // Async compute: the report's QueueWaits are the timeline-semaphore waits Execute() really submits. Graphics "Produce" writes
+        // A; async "Compute" reads A, writes B; graphics "Independent" touches neither; graphics "Consume" reads B. Expected: one
+        // fork Produce -> Compute, one join Compute -> Consume, and the submissions carry the same waits.
+        {
+            renderGraph.SetAsyncCompute(true);
+            renderGraph.SetReportEnabled(true);
+            const uint64_t tick = kTickCount + 1;
+            device.beginFrame(tick);
+            const uint32_t frameSlot = static_cast<uint32_t>(tick % kFramesInFlight);
+            renderGraph.Reset({ tick, kVirtualExtent, kVirtualExtent });
+            nri::RGBuffer bufferA = renderGraph.CreateBuffer("AsyncInput", { .Size = 256 });
+            nri::RGBuffer bufferB = renderGraph.CreateBuffer("AsyncOutput", { .Size = 256 });
+            nri::RGBuffer bufferC = renderGraph.CreateBuffer("GraphicsOnly", { .Size = 256 });
+            renderGraph.AddPass("Produce", nri::RGPassFlags::NeverCull, [&](nri::RGBuilder& b) { bufferA = b.Write(bufferA); },
+                [](nri::RGPassContext&) {});
+            renderGraph.AddPass("Compute", nri::RGPassFlags::NeverCull | nri::RGPassFlags::AsyncCompute,
+                [&](nri::RGBuilder& b) { b.Read(bufferA); bufferB = b.Write(bufferB); }, [](nri::RGPassContext&) {});
+            renderGraph.AddPass("Independent", nri::RGPassFlags::NeverCull, [&](nri::RGBuilder& b) { bufferC = b.Write(bufferC); },
+                [](nri::RGPassContext&) {});
+            renderGraph.AddPass("Consume", nri::RGPassFlags::NeverCull, [&](nri::RGBuilder& b) { b.Read(bufferB); },
+                [](nri::RGPassContext&) {});
+            renderGraph.Compile();
+            const auto submissions = renderGraph.Execute(frameSlot);
+            size_t submittedWaits = 0;
+            for (const auto& sub : submissions)
+            {
+                submittedWaits += sub.Waits.size();
+                device.submit(sub.Queue, sub.CommandBuffers, sub.Waits, sub.Signals);
+            }
+            const nri::RGFrameReport& report = renderGraph.GetReport();
+            auto passName = [&](uint32_t pass) -> std::string {
+                return pass < report.Passes.size() && report.Passes[pass].Name ? report.Passes[pass].Name : "?";
+            };
+            bool fork = false, join = false;
+            for (const nri::RGFrameReport::QueueWait& wait : report.QueueWaits)
+            {
+                std::printf("[HeadlessNone] Queue wait: %s %s -> %s\n", wait.Join ? "join" : "fork", passName(wait.SignalPass).c_str(),
+                            passName(wait.WaitPass).c_str());
+                fork |= !wait.Join && passName(wait.SignalPass) == "Produce" && passName(wait.WaitPass) == "Compute";
+                join |= wait.Join && passName(wait.SignalPass) == "Compute" && passName(wait.WaitPass) == "Consume";
+            }
+            const bool asyncFlag = report.Passes.size() == 4 && report.Passes[1].AsyncCompute && !report.Passes[0].AsyncCompute;
+            if (!fork || !join || report.QueueWaits.size() != 2 || submittedWaits != report.QueueWaits.size() || !asyncFlag)
+            {
+                std::fprintf(stderr, "[HeadlessNone] QueueWaits: expected fork Produce -> Compute and join Compute -> Consume (%zu waits "
+                                     "reported, %zu submitted, async flag %d).\n",
+                             report.QueueWaits.size(), submittedWaits, asyncFlag ? 1 : 0);
+                return 1;
+            }
+            std::printf("[HeadlessNone] QueueWaits: fork and join match the submitted timeline waits.\n");
+            renderGraph.SetAsyncCompute(false);
+            renderGraph.SetReportEnabled(false);
         }
 
         renderGraph.ReleaseResources();

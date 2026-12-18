@@ -29,7 +29,8 @@ namespace NRI
         std::unique_ptr<CommandAllocator> createCommandAllocator(CommandBufferReset resetMode, QueueType queue) override;
         std::unique_ptr<TimelineSemaphore> createTimelineSemaphore(uint64_t initialValue) override;
         bool hasDedicatedTransferQueue() const override { return false; }
-        bool hasAsyncComputeQueue() const override { return false; }
+        // Reported so the render graph's async compute planning (fork / join waits) runs headless; submit() signals at once.
+        bool hasAsyncComputeQueue() const override { return true; }
         std::unique_ptr<Texture2D> createTexture(const TextureDesc& desc) override;
         std::unique_ptr<Buffer> createBuffer(const BufferDesc& desc) override;
         std::unique_ptr<DescriptorHeap> createDescriptorHeap(const DescriptorHeapDesc& desc) override;
