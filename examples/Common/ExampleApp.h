@@ -456,6 +456,10 @@ namespace nox
                     api = NRI_GRAPHICS_API_METAL;
                 else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc)
                     m_MaxFrames = std::atoi(argv[++i]);
+                else if (!std::strcmp(argv[i], "--width") && i + 1 < argc)
+                    m_Width = std::max(64, std::atoi(argv[++i]));
+                else if (!std::strcmp(argv[i], "--height") && i + 1 < argc)
+                    m_Height = std::max(64, std::atoi(argv[++i]));
                 else if (!std::strcmp(argv[i], "--vsync"))
                     vsync = true;
                 else if (!std::strcmp(argv[i], "--tearing"))

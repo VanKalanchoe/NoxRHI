@@ -217,6 +217,8 @@ public:
         const uint64_t size = nriCalculateShaderTableSize(1, missCount, hitCount, 0, baseAlignment);
         m_ShaderTable = host.device.createBuffer({ .size = size, .usage = NRI_BUFFER_USAGE_SHADER_BINDING_TABLE });
         auto* mapped = static_cast<uint8_t*>(m_ShaderTable.map(0, size));
+        if (!mapped)
+            throw std::runtime_error("RayTracingPipeline: failed to map shader binding table");
         nriBakeShaderTable(mapped, m_ShaderTable.getDeviceAddress(), handles, handleSize, baseAlignment, int32_t(rayGenIndex),
                            missIndices, missCount, hitIndices, hitCount, nullptr, 0, &m_Table);
         m_ShaderTable.unmap();
@@ -255,7 +257,10 @@ public:
             instances[i].flags = cutout ? 0u : kInstanceForceOpaque;
             instances[i].accelerationStructureReference = m_Blas.getDeviceAddress();
         }
-        std::memcpy(instanceBuffer.map(0, instances.size() * sizeof(instances[0])), instances.data(), instances.size() * sizeof(instances[0]));
+        void* mappedInstances = instanceBuffer.map(0, instances.size() * sizeof(instances[0]));
+        if (!mappedInstances)
+            throw std::runtime_error("RayTracingPipeline: failed to map TLAS instance buffer");
+        std::memcpy(mappedInstances, instances.data(), instances.size() * sizeof(instances[0]));
         instanceBuffer.unmap();
         return uint32_t(objects.size());
     }

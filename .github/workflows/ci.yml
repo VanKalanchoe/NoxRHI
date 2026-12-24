@@ -100,9 +100,16 @@ jobs:
           $failed = 0
           Write-Host "=== BindlessScene --probe ==="
           ./BindlessScene.exe --dx12 --frames 5 --probe
-          foreach ($example in 'GpuParticles', 'BindlessScene', 'MeshletCulling', 'RayQueryShadows', 'RayTracingPipeline', 'PathTracer') {
+          foreach ($example in 'GpuParticles', 'BindlessScene', 'MeshletCulling') {
             Write-Host "=== $example ==="
             & "./$example.exe" --dx12 --frames 30
+            $code = $LASTEXITCODE
+            if ($code -ne 0) { Write-Host ("$example exit code: {0} (0x{0:X8})" -f $code); $failed = 1 }
+          }
+          # Ray-traced examples run at 320x180 on WARP so each CPU software DispatchRays frame stays well below Windows WDDM TDR.
+          foreach ($example in 'RayQueryShadows', 'RayTracingPipeline', 'PathTracer') {
+            Write-Host "=== $example ==="
+            & "./$example.exe" --dx12 --width 320 --height 180 --frames 30
             $code = $LASTEXITCODE
             if ($code -ne 0) { Write-Host ("$example exit code: {0} (0x{0:X8})" -f $code); $failed = 1 }
           }
@@ -110,7 +117,7 @@ jobs:
           # DispatchRays; it fails itself when its image is not written): without the cut-outs (hit group 0 only) and with the probe.
           foreach ($options in @('--no-cutouts'), @('--probe')) {
             Write-Host "=== RayTracingPipeline $options ==="
-            & ./RayTracingPipeline.exe --dx12 --frames 30 @options
+            & ./RayTracingPipeline.exe --dx12 --width 320 --height 180 --frames 30 @options
             $code = $LASTEXITCODE
             if ($code -ne 0) { Write-Host ("RayTracingPipeline $options exit code: {0} (0x{0:X8})" -f $code); $failed = 1 }
           }
@@ -126,7 +133,7 @@ jobs:
           # a guide view, and the shader checks.
           foreach ($options in @('--probe'), @('--mode', 'noisy', '--probe'), @('--guide', '1'), @('--shader-checks'), @('--watch')) {
             Write-Host "=== PathTracer $options ==="
-            & ./PathTracer.exe --dx12 --frames 12 @options
+            & ./PathTracer.exe --dx12 --width 320 --height 180 --frames 12 @options
             $code = $LASTEXITCODE
             if ($code -ne 0) { Write-Host ("PathTracer $options exit code: {0} (0x{0:X8})" -f $code); $failed = 1 }
           }
