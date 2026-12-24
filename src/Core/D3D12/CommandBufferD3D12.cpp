@@ -350,7 +350,11 @@ namespace NRI
         if (clearRects.empty())
             return;
         const float clearColor[4] = { color.r, color.g, color.b, color.a };
-        m_cmdList->ClearRenderTargetView(m_boundRtv[colorAttachmentIndex], clearColor, static_cast<UINT>(clearRects.size()), clearRects.data());
+        // A few at a time: NVIDIA's driver (610.88) ends the process on a call with 64 rectangles, 16 are fine.
+        constexpr size_t RectsPerCall = 16;
+        for (size_t first = 0; first < clearRects.size(); first += RectsPerCall)
+            m_cmdList->ClearRenderTargetView(m_boundRtv[colorAttachmentIndex], clearColor,
+                                             static_cast<UINT>(std::min(RectsPerCall, clearRects.size() - first)), clearRects.data() + first);
     }
 
     void CommandBufferD3D12::setPrimitiveTopology(const PrimitiveTopology& topology)

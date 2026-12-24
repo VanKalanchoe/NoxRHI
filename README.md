@@ -325,6 +325,9 @@ last shader when it bound the same pipeline as before. Code that records its own
 
 ### Debugging a GPU crash (`ErrorDeviceLost`, device removed)
 
+On D3D12 start with `NOXRHI_D3D12_DEBUG=1`: the debug layer and its messages in any build. A wrong call is often named there long before the
+device is lost.
+
 With validation on (a Debug build), or in any build with `NOXRHI_VK_DIAGNOSTICS=1` (Vulkan) / `NOXRHI_D3D12_DRED=1` (D3D12), a lost
 device prints a **GPU crash report** to the log instead of only `vk::raii::Device::waitForFences: ErrorDeviceLost`:
 

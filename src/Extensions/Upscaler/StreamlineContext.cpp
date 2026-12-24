@@ -830,6 +830,8 @@ namespace NRI
             opts.balancedPreset = sl::DLSSPreset::ePresetK;
             opts.performancePreset = sl::DLSSPreset::ePresetM;
             opts.ultraPerformancePreset = sl::DLSSPreset::ePresetL;
+            if (desc.model == NRI_UPSCALER_MODEL_FAST)
+                opts.dlaaPreset = opts.qualityPreset = opts.balancedPreset = opts.performancePreset = opts.ultraPerformancePreset = sl::DLSSPreset::ePresetE;
 
             const sl::Result optRes = slDLSSSetOptions(viewport, opts);
             if (optRes != sl::Result::eOk)

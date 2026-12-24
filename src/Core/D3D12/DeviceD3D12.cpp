@@ -93,8 +93,11 @@ namespace NRI
 
         char gbvValue[8]{};
         const bool gbvRequested = GetEnvironmentVariableA("NOXRHI_D3D12_GBV", gbvValue, sizeof(gbvValue)) > 0 && gbvValue[0] == '1';
+        // NOXRHI_D3D12_DEBUG=1: the debug layer's messages in any build.
+        char debugValue[8]{};
+        const bool debugRequested = GetEnvironmentVariableA("NOXRHI_D3D12_DEBUG", debugValue, sizeof(debugValue)) > 0 && debugValue[0] == '1';
         UINT dxgiFlags = 0;
-        if (desc.enableValidation || gbvRequested)
+        if (desc.enableValidation || gbvRequested || debugRequested)
         {
             ComPtr<ID3D12Debug> debugController;
             if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController))))
@@ -192,7 +195,7 @@ namespace NRI
                 s_reportingDevice->reportDeviceRemoved();
         };
 
-        if (desc.enableValidation)
+        if (desc.enableValidation || debugRequested)
         {
             ComPtr<ID3D12InfoQueue1> infoQueue;
             if (SUCCEEDED(m_device.As(&infoQueue)))

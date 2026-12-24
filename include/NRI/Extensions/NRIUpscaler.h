@@ -23,6 +23,14 @@ typedef enum NriUpscalerMode
     NRI_UPSCALER_MODE_ULTRA_PERFORMANCE = 5
 } NriUpscalerMode;
 
+// DLSS Super Resolution's network. BEST: NVIDIA's pick for the mode (the transformer models). FAST: the convolutional model (preset E)
+// where the mode has it, about half the time for a slightly less stable picture. Other upscalers have one model.
+typedef enum NriUpscalerModel
+{
+    NRI_UPSCALER_MODEL_BEST = 0,
+    NRI_UPSCALER_MODEL_FAST = 1
+} NriUpscalerModel;
+
 typedef struct NriUpscalerDesc
 {
     NriUpscalerType type;
@@ -72,6 +80,7 @@ typedef struct NriUpscalerEvaluateDesc
     bool reset;
     bool disableHDR;            // False (default) treats input/output color buffers as HDR
     NriUpscalerMode mode;
+    NriUpscalerModel model;     // 0: the best
 } NriUpscalerEvaluateDesc;
 
 NRI_API bool NRI_CALL nriIsStreamlineInitialized(NriDevice device);

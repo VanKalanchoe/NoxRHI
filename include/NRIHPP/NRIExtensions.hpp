@@ -563,6 +563,7 @@ namespace nri
     // Upscaler extension (Streamline / DLSS Super Resolution / DLSS-RR)
     using UpscalerType = NriUpscalerType;
     using UpscalerMode = NriUpscalerMode;
+    using UpscalerModel = NriUpscalerModel;
     using UpscalerDesc = NriUpscalerDesc;
     using UpscalerOptimalSettings = NriUpscalerOptimalSettings;
     using UpscalerEvaluateDesc = NriUpscalerEvaluateDesc;
