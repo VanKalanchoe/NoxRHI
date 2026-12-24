@@ -150,6 +150,14 @@ namespace
             }
             out.triangles = triStorage;
         }
+        if (d.aabbs && d.aabbCount > 0)
+        {
+            if (!out.triangles.empty())
+                NRI_LOG_ERROR("A bottom level acceleration structure holds triangles or boxes, not both: the boxes are left out");
+            else
+                for (uint32_t i = 0; i < d.aabbCount; ++i)
+                    out.aabbs.push_back({ d.aabbs[i].aabbBufferAddress, d.aabbs[i].stride, d.aabbs[i].primitiveCount, d.aabbs[i].isOpaque });
+        }
         out.instances = { d.instances.instanceBufferAddress, d.instances.instanceCount };
         return out;
     }

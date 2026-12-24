@@ -45,6 +45,15 @@
             bool isOpaque = true;
         };
 
+        // Boxes (procedural primitives): min xyz, max xyz as floats, `stride` bytes apart.
+        struct AccelerationStructureAabbsDesc
+        {
+            uint64_t aabbBufferAddress = 0;
+            uint32_t stride = 24;
+            uint32_t primitiveCount = 0;
+            bool isOpaque = true;
+        };
+
         struct AccelerationStructureInstancesDesc
         {
             uint64_t instanceBufferAddress = 0;
@@ -58,6 +67,8 @@
 
             // Bottom-Level: list of triangle submeshes
             std::vector<AccelerationStructureTrianglesDesc> triangles;
+            // ... or of boxes (never both in one structure)
+            std::vector<AccelerationStructureAabbsDesc> aabbs;
 
             // Top-Level: instance records
             AccelerationStructureInstancesDesc instances;

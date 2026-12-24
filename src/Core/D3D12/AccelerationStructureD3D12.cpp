@@ -43,6 +43,16 @@ namespace NRI
                 g.Triangles.IndexCount = tri.primitiveCount * 3;
                 g.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
             }
+            for (const AccelerationStructureAabbsDesc& boxes : desc.aabbs)
+            {
+                D3D12_RAYTRACING_GEOMETRY_DESC g{};
+                g.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
+                g.Flags = boxes.isOpaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+                g.AABBs.AABBCount = boxes.primitiveCount;
+                g.AABBs.AABBs.StartAddress = boxes.aabbBufferAddress;
+                g.AABBs.AABBs.StrideInBytes = boxes.stride;
+                geometries.push_back(g);
+            }
             inputs.NumDescs = static_cast<UINT>(geometries.size());
             inputs.pGeometryDescs = geometries.data();
         }

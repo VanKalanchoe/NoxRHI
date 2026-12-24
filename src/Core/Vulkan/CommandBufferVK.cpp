@@ -1008,6 +1008,15 @@ namespace NRI
                     };
                     ranges.push_back(range);
                 }
+                for (const AccelerationStructureAabbsDesc& boxes : buildDesc.aabbs)
+                {
+                    geometries.push_back(vk::AccelerationStructureGeometryKHR{
+                        .geometryType = vk::GeometryTypeKHR::eAabbs,
+                        .geometry     = vk::AccelerationStructureGeometryAabbsDataKHR{ .data = boxes.aabbBufferAddress, .stride = boxes.stride },
+                        .flags        = boxes.isOpaque ? vk::GeometryFlagBitsKHR::eOpaque : vk::GeometryFlagsKHR{}
+                    });
+                    ranges.push_back(vk::AccelerationStructureBuildRangeInfoKHR{ .primitiveCount = boxes.primitiveCount });
+                }
 
                 vk::AccelerationStructureBuildGeometryInfoKHR buildInfo{
                     .type                     = vk::AccelerationStructureTypeKHR::eBottomLevel,

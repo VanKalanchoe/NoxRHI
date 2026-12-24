@@ -29,6 +29,7 @@ namespace nri
     using AccelerationStructureType = NriAccelerationStructureType;
     using AccelerationStructureBuildSizes = NriAccelerationStructureBuildSizes;
     using AccelerationStructureTrianglesDesc = NriAccelerationStructureTrianglesDesc;
+    using AccelerationStructureAabbsDesc = NriAccelerationStructureAabbsDesc;
     using AccelerationStructureInstancesDesc = NriAccelerationStructureInstancesDesc;
     using AccelerationStructureInstance = NriAccelerationStructureInstance;
     using StridedDeviceAddressRegion = NriStridedDeviceAddressRegion;

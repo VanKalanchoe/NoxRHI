@@ -32,6 +32,17 @@ typedef struct NriAccelerationStructureTrianglesDesc
     bool isOpaque;
 } NriAccelerationStructureTrianglesDesc;
 
+// One bottom level geometry of boxes (procedural primitives): six floats each -- minimum x, y, z, then maximum x, y, z -- `stride` bytes
+// apart (a multiple of 8). A ray that enters a box is a candidate: a ray query's loop or an intersection shader decides where it hits. A box
+// whose minimum x is NaN is inactive.
+typedef struct NriAccelerationStructureAabbsDesc
+{
+    uint64_t aabbBufferAddress;
+    uint32_t stride;
+    uint32_t primitiveCount;
+    bool isOpaque; // false: the hit groups' any hit shaders run too
+} NriAccelerationStructureAabbsDesc;
+
 typedef struct NriAccelerationStructureInstancesDesc
 {
     uint64_t instanceBufferAddress;
@@ -45,6 +56,9 @@ typedef struct NriAccelerationStructureBuildDesc
     const NriAccelerationStructureTrianglesDesc* triangles;
     uint32_t triangleCount;
     NriAccelerationStructureInstancesDesc instances;
+    // Bottom level: boxes instead of triangles (one structure holds one kind: `triangles` null then).
+    const NriAccelerationStructureAabbsDesc* aabbs;
+    uint32_t aabbCount;
 } NriAccelerationStructureBuildDesc;
 
 typedef struct NriAccelerationStructureBuildSizes

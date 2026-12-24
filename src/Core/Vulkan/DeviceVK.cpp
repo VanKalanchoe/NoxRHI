@@ -162,6 +162,15 @@ namespace NRI
                 geometries.push_back(geometry);
                 maxPrimitiveCounts.push_back(tri.primitiveCount);
             }
+            for (const AccelerationStructureAabbsDesc& boxes : desc.aabbs)
+            {
+                geometries.push_back(vk::AccelerationStructureGeometryKHR{
+                    .geometryType = vk::GeometryTypeKHR::eAabbs,
+                    .geometry = vk::AccelerationStructureGeometryAabbsDataKHR{ .data = boxes.aabbBufferAddress, .stride = boxes.stride },
+                    .flags = boxes.isOpaque ? vk::GeometryFlagBitsKHR::eOpaque : vk::GeometryFlagsKHR{}
+                });
+                maxPrimitiveCounts.push_back(boxes.primitiveCount);
+            }
 
             vk::AccelerationStructureBuildGeometryInfoKHR buildInfo{
                 .type = vk::AccelerationStructureTypeKHR::eBottomLevel,

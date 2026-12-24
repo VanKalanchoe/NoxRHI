@@ -120,6 +120,22 @@ namespace NRI
                 geomPtrs.push_back(gd.get());
                 ownedGeoms.push_back(std::move(gd));
             }
+            // Boxes (procedural primitives): Metal reads the same six floats (MTLAxisAlignedBoundingBox).
+            std::vector<NS::SharedPtr<MTL4::AccelerationStructureBoundingBoxGeometryDescriptor>> ownedBoxes;
+            for (const AccelerationStructureAabbsDesc& boxes : desc.aabbs)
+            {
+                auto gd = NS::TransferPtr(MTL4::AccelerationStructureBoundingBoxGeometryDescriptor::alloc()->init());
+                gd->setOpaque(boxes.isOpaque);
+                gd->setBoundingBoxCount(boxes.primitiveCount);
+                gd->setBoundingBoxStride(boxes.stride);
+                if (boxes.aabbBufferAddress != 0)
+                {
+                    const uint64_t remaining = device.lookupRemainingBufferSize(boxes.aabbBufferAddress);
+                    gd->setBoundingBoxBuffer(MTL4::BufferRange::Make(boxes.aabbBufferAddress, remaining != 0 ? remaining : uint64_t(boxes.primitiveCount) * boxes.stride));
+                }
+                geomPtrs.push_back(gd.get());
+                ownedBoxes.push_back(std::move(gd));
+            }
 
             if (!geomPtrs.empty())
             {
@@ -202,6 +218,23 @@ namespace NRI
 
                 geomPtrs.push_back(gd.get());
                 ownedGeoms.push_back(std::move(gd));
+            }
+            // Boxes (procedural primitives): Metal reads the same six floats (MTLAxisAlignedBoundingBox).
+            std::vector<NS::SharedPtr<MTL::AccelerationStructureBoundingBoxGeometryDescriptor>> ownedBoxes;
+            for (const AccelerationStructureAabbsDesc& boxes : desc.aabbs)
+            {
+                auto gd = NS::TransferPtr(MTL::AccelerationStructureBoundingBoxGeometryDescriptor::alloc()->init());
+                gd->setOpaque(boxes.isOpaque);
+                gd->setBoundingBoxCount(boxes.primitiveCount);
+                gd->setBoundingBoxStride(boxes.stride);
+                uint64_t offset = 0, remaining = 0;
+                if (MTL::Buffer* bb = boxes.aabbBufferAddress != 0 ? device.lookupBuffer(boxes.aabbBufferAddress, offset, remaining) : nullptr)
+                {
+                    gd->setBoundingBoxBuffer(bb);
+                    gd->setBoundingBoxBufferOffset(static_cast<NS::UInteger>(offset));
+                }
+                geomPtrs.push_back(gd.get());
+                ownedBoxes.push_back(std::move(gd));
             }
 
             if (!geomPtrs.empty())
