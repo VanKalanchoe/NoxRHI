@@ -665,9 +665,11 @@ namespace NRI
             if (hitGroups[g].intersection != ~0u)
                 maxIsStack = std::max(maxIsStack, properties->GetShaderStackSize((prefix + L"intersection").c_str()));
         }
+        const UINT64 depth = pipelineConfig.MaxTraceRecursionDepth;
         const UINT64 explicitStackSize = std::max<UINT64>(
             defaultStackSize,
-            rgStack + std::max({ maxChStack, maxMissStack, maxIsStack }) + maxAhStack + 4096u);
+            rgStack + std::max({ maxChStack, maxMissStack, maxIsStack + maxAhStack }) +
+            (depth > 1 ? (depth - 1) * std::max(maxChStack, maxMissStack) : 0u) + 4096u);
         if (explicitStackSize > defaultStackSize)
             properties->SetPipelineStackSize(explicitStackSize);
         NRI_LOG_INFO("PipelineD3D12 RT '{}': defaultStack={}, setStack={} (RG={}, MS={}, CH={}, AH={})",

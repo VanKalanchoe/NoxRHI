@@ -126,14 +126,37 @@ namespace NRI
             }
         }
 
+        // NOXRHI_D3D12_WARP=1: Microsoft's software adapter (WARP) instead of the largest hardware GPU -- for machines without one, such
+        // as CI runners, where it runs the same shaders (ShaderCompat --dx12). If a redistributable d3d10warp.dll (from the
+        // Microsoft.Direct3D.WARP NuGet package) is provided via NOXRHI_D3D12_WARP_DLL or in a WARP\ subdirectory beside the executable,
+        // preload it by full path before CreateDXGIFactory2 so DXGI/D3D12 uses it instead of the older inbox system d3d10warp.dll.
+        char warpValue[8]{};
+        const bool warpRequested = GetEnvironmentVariableA("NOXRHI_D3D12_WARP", warpValue, sizeof(warpValue)) > 0 && warpValue[0] == '1';
+        if (warpRequested)
+        {
+            wchar_t warpDllPath[MAX_PATH]{};
+            if (GetEnvironmentVariableW(L"NOXRHI_D3D12_WARP_DLL", warpDllPath, MAX_PATH) > 0 && warpDllPath[0] != L'\0')
+            {
+                if (LoadLibraryW(warpDllPath))
+                    NRI_LOG_INFO("D3D12: preloaded custom WARP DLL from NOXRHI_D3D12_WARP_DLL");
+            }
+            else
+            {
+                wchar_t exePath[MAX_PATH]{};
+                if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0)
+                {
+                    const std::filesystem::path candidate = std::filesystem::path(exePath).parent_path() / L"WARP" / L"d3d10warp.dll";
+                    if (std::filesystem::exists(candidate) && LoadLibraryW(candidate.c_str()))
+                        NRI_LOG_INFO("D3D12: preloaded redistributable WARP DLL from WARP\\d3d10warp.dll");
+                }
+            }
+        }
+
         ThrowIfFailed(CreateDXGIFactory2(dxgiFlags, IID_PPV_ARGS(&m_factory)), "CreateDXGIFactory2");
 
         ComPtr<IDXGIAdapter1> adapter1;
         SIZE_T maxVram = 0;
-        // NOXRHI_D3D12_WARP=1: Microsoft's software adapter (WARP) instead of the largest hardware GPU -- for machines without one, such
-        // as CI runners, where it runs the same shaders (ShaderCompat --dx12).
-        char warpValue[8]{};
-        if (GetEnvironmentVariableA("NOXRHI_D3D12_WARP", warpValue, sizeof(warpValue)) > 0 && warpValue[0] == '1')
+        if (warpRequested)
         {
             ComPtr<IDXGIAdapter1> warp;
             if (SUCCEEDED(m_factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) &&

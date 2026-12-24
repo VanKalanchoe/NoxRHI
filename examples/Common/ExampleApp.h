@@ -694,17 +694,27 @@ namespace nox
             if (device)
             {
                 device.waitIdle();
-                for (uint32_t slot = 0; m_ChecksOn && slot < kFramesInFlight; ++slot)
-                    if (m_ChecksPending[slot])
-                        ReadShaderChecks(slot); // (the last frames' reports)
-                for (auto& [name, probe] : m_Probes)
-                    for (uint32_t slot = 0; slot < kFramesInFlight; ++slot)
-                        if (probe.pending[slot])
-                            PrintProbe(name.c_str(), probe, slot);
-                for (auto& [name, watch] : m_Watches)
-                    for (uint32_t slot = 0; slot < kFramesInFlight; ++slot)
-                        if (watch.pending[slot])
-                            CheckWatch(name.c_str(), watch, slot, 64ull * 64 * watch.bytesPerPixel);
+                if (result != SDL_APP_FAILURE)
+                {
+                    try
+                    {
+                        for (uint32_t slot = 0; m_ChecksOn && slot < kFramesInFlight; ++slot)
+                            if (m_ChecksPending[slot])
+                                ReadShaderChecks(slot); // (the last frames' reports)
+                        for (auto& [name, probe] : m_Probes)
+                            for (uint32_t slot = 0; slot < kFramesInFlight; ++slot)
+                                if (probe.pending[slot])
+                                    PrintProbe(name.c_str(), probe, slot);
+                        for (auto& [name, watch] : m_Watches)
+                            for (uint32_t slot = 0; slot < kFramesInFlight; ++slot)
+                                if (watch.pending[slot])
+                                    CheckWatch(name.c_str(), watch, slot, 64ull * 64 * watch.bytesPerPixel);
+                    }
+                    catch (const std::exception& e)
+                    {
+                        std::fprintf(stderr, "[%s] shutdown readback failed on %s: %s\n", m_Example ? m_Example->Name() : "", ApiName(), e.what());
+                    }
+                }
                 m_ChecksTexture.reset();
                 for (nri::Buffer& readback : m_ChecksReadback)
                     readback.reset();

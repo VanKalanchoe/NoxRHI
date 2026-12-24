@@ -103,7 +103,15 @@ namespace NRI
         if (!m_frameFence || !m_frameFenceEvent)
             return;
         const uint64_t waitValue = m_frameFenceValues[frameIndex % m_frameFenceValues.size()];
-        if (waitValue > 0 && m_frameFence->GetCompletedValue() < waitValue)
+        if (waitValue == 0)
+            return;
+        const uint64_t completed = m_frameFence->GetCompletedValue();
+        if (completed == UINT64_MAX)
+        {
+            HRESULT reason = m_deviceD3D12.getNativeDevice() ? m_deviceD3D12.getNativeDevice()->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+            ThrowIfFailed(FAILED(reason) ? reason : DXGI_ERROR_DEVICE_REMOVED, "Swapchain WaitForFrameSlot");
+        }
+        if (completed < waitValue)
         {
             ThrowIfFailed(m_frameFence->SetEventOnCompletion(waitValue, m_frameFenceEvent), "Swapchain SetEventOnCompletion");
             WaitForSingleObject(m_frameFenceEvent, INFINITE);

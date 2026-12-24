@@ -72,7 +72,8 @@ jobs:
           ./build/${{ matrix.config }}/HeadlessRender.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # ShaderCompat on real D3D12: Microsoft's software adapter (WARP), with the DXC release that compiles Slang's DXIL beside it.
+      # ShaderCompat on real D3D12: Microsoft's software adapter (WARP), with the DXC release that compiles Slang's DXIL beside it,
+      # and the redistributable Microsoft.Direct3D.WARP 1.0.23 d3d10warp.dll in WARP\ (fixing inbox WARP's DXR + SM 6.6 bugs).
       - name: Run ShaderCompat on D3D12 (WARP)
         shell: pwsh
         env:
@@ -81,6 +82,16 @@ jobs:
           curl.exe -fSL https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/dxc_2025_07_14.zip -o "$env:TEMP\dxc.zip"
           Expand-Archive "$env:TEMP\dxc.zip" "$env:TEMP\dxc" -Force
           Copy-Item "$env:TEMP\dxc\bin\x64\dxcompiler.dll", "$env:TEMP\dxc\bin\x64\dxil.dll" ./build/${{ matrix.config }}/
+          curl.exe -fSL https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/1.0.23/microsoft.direct3d.warp.1.0.23.nupkg -o "$env:TEMP\warp.zip"
+          Expand-Archive "$env:TEMP\warp.zip" "$env:TEMP\warp" -Force
+          $warpDll = Get-ChildItem -Path "$env:TEMP\warp" -Recurse -Filter "d3d10warp.dll" | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          if ($warpDll) {
+            New-Item -ItemType Directory -Force -Path "./build/${{ matrix.config }}/WARP" | Out-Null
+            Copy-Item $warpDll.FullName "./build/${{ matrix.config }}/WARP/d3d10warp.dll"
+            Write-Host "Installed redistributable WARP DLL from $($warpDll.FullName)"
+          } else {
+            Write-Warning "Could not locate x64 d3d10warp.dll in Microsoft.Direct3D.WARP package; falling back to inbox WARP"
+          }
           Push-Location ./build/${{ matrix.config }}
           ./ShaderCompat.exe --dx12 --verbose
           $code = $LASTEXITCODE
