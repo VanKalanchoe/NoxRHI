@@ -96,12 +96,17 @@ namespace nri
         std::unique_ptr<BufferEntry> CreateBuffer(const RGBufferKey& key);
         void DestroyTexture(std::unique_ptr<TextureEntry>& texture);
         void DestroyBuffer(std::unique_ptr<BufferEntry>& buffer);
+        void ReleaseIdle();
         void ScheduleRelease(std::unique_ptr<TextureEntry> texture);
         void ScheduleRelease(std::unique_ptr<BufferEntry> buffer);
 
     private:
         static constexpr uint64_t ReleaseDelayFrames = 4;
+        // A transient resource no pass used for this many frames is idle; a history's contents are given up (created again when it is back).
         static constexpr uint64_t UnusedKeepFrames = 120;
+        // Idle transient resources stay for the pass that needs them again -- one that runs every few seconds (a shadow map drawn when
+        // something moved) had its textures made anew each time, 9 to 14 ms on a nearly full card. Beyond this the longest idle go.
+        static constexpr uint64_t IdleBudgetBytes = 128ull << 20;
 
         struct PendingRelease
         {

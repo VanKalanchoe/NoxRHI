@@ -35,29 +35,7 @@ namespace nri
     {
         const auto unused = [this](uint64_t lastUsedFrame) { return lastUsedFrame + UnusedKeepFrames < m_Frame; };
 
-        for (size_t i = 0; i < m_Textures.size();)
-        {
-            if (unused(m_Textures[i]->LastUsedFrame))
-            {
-                ScheduleRelease(std::move(m_Textures[i]));
-                m_Textures[i] = std::move(m_Textures.back());
-                m_Textures.pop_back();
-                continue;
-            }
-            ++i;
-        }
-
-        for (size_t i = 0; i < m_Buffers.size();)
-        {
-            if (unused(m_Buffers[i]->LastUsedFrame))
-            {
-                ScheduleRelease(std::move(m_Buffers[i]));
-                m_Buffers[i] = std::move(m_Buffers.back());
-                m_Buffers.pop_back();
-                continue;
-            }
-            ++i;
-        }
+        ReleaseIdle();
 
         for (auto it = m_TextureHistories.begin(); it != m_TextureHistories.end();)
         {
@@ -81,6 +59,39 @@ namespace nri
             for (std::unique_ptr<BufferEntry>& buffer : it->second.Buffers)
                 ScheduleRelease(std::move(buffer));
             it = m_BufferHistories.erase(it);
+        }
+    }
+
+    void RGResourcePool::ReleaseIdle()
+    {
+        const auto idle = [this](uint64_t lastUsedFrame) { return lastUsedFrame + UnusedKeepFrames < m_Frame; };
+        uint64_t bytes = 0;
+        for (const std::unique_ptr<TextureEntry>& texture : m_Textures)
+            bytes += idle(texture->LastUsedFrame) ? EstimateTextureBytes(texture->Key) : 0;
+        for (const std::unique_ptr<BufferEntry>& buffer : m_Buffers)
+            bytes += idle(buffer->LastUsedFrame) ? buffer->Key.Size : 0;
+
+        while (bytes > IdleBudgetBytes)
+        {
+            const auto older = [](const auto& a, const auto& b) { return a->LastUsedFrame < b->LastUsedFrame; };
+            const auto texture = std::min_element(m_Textures.begin(), m_Textures.end(), older);
+            const auto buffer = std::min_element(m_Buffers.begin(), m_Buffers.end(), older);
+            if (texture != m_Textures.end() && (buffer == m_Buffers.end() || (*texture)->LastUsedFrame <= (*buffer)->LastUsedFrame))
+            {
+                bytes -= std::min(bytes, EstimateTextureBytes((*texture)->Key));
+                ScheduleRelease(std::move(*texture));
+                *texture = std::move(m_Textures.back());
+                m_Textures.pop_back();
+            }
+            else if (buffer != m_Buffers.end())
+            {
+                bytes -= std::min(bytes, (*buffer)->Key.Size);
+                ScheduleRelease(std::move(*buffer));
+                *buffer = std::move(m_Buffers.back());
+                m_Buffers.pop_back();
+            }
+            else
+                break;
         }
     }
 
