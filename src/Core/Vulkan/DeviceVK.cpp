@@ -707,6 +707,12 @@ namespace NRI
 
         auto features = m_physicalDevice.template getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderObjectFeaturesEXT, vk::PhysicalDeviceMeshShaderFeaturesEXT>();
         m_shaderObjectsEnabled = features.template get<vk::PhysicalDeviceShaderObjectFeaturesEXT>().shaderObject;
+        // NOXRHI_VK_SHADER_STATS=1: what the driver made of every shader (registers, instructions, spills), in the log. Only pipelines
+        // report it, so they are built instead of shader objects.
+        const char* shaderStatsEnv = std::getenv("NOXRHI_VK_SHADER_STATS");
+        m_shaderStatsEnabled = shaderStatsEnv && shaderStatsEnv[0] == '1';
+        if (m_shaderStatsEnabled)
+            m_shaderObjectsEnabled = false;
         m_pipelineStatisticsEnabled = features.template get<vk::PhysicalDeviceFeatures2>().features.pipelineStatisticsQuery &&
                                       features.template get<vk::PhysicalDeviceMeshShaderFeaturesEXT>().meshShaderQueries;
 
@@ -906,6 +912,20 @@ namespace NRI
                     m_deviceFaultEnabled = true;
                 }
             }
+        }
+
+        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR executableFeatures{ .pipelineExecutableInfo = vk::True };
+        if (m_shaderStatsEnabled && !isExtensionAvailable(vk::KHRPipelineExecutablePropertiesExtensionName))
+        {
+            m_shaderStatsEnabled = false;
+            NRI_LOG_WARN("NOXRHI_VK_SHADER_STATS: the driver has no VK_KHR_pipeline_executable_properties.");
+        }
+        if (m_shaderStatsEnabled)
+        {
+            addIfNotPresent(vk::KHRPipelineExecutablePropertiesExtensionName);
+            vk::PhysicalDeviceFeatures2& features2 = featureChain.get<vk::PhysicalDeviceFeatures2>();
+            executableFeatures.pNext = features2.pNext;
+            features2.pNext = &executableFeatures;
         }
 
         float queuePriority = 0.5f;

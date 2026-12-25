@@ -44,6 +44,7 @@ namespace NRI
         uint32_t getMSAASampleCount() const override { return static_cast<uint32_t>(m_msaaSamples); }
         vk::raii::Device& getDevice() { return m_device; }
         bool isShaderObjectExtensionEnabled() const { return m_shaderObjectsEnabled; }
+        bool areShaderStatsEnabled() const { return m_shaderStatsEnabled; }
         bool isPipelineStatisticsEnabled() const { return m_pipelineStatisticsEnabled; }
         bool isMemoryBudgetSupported() const override { return m_memoryBudgetEnabled; }
         bool supportsSparseBuffers() const override { return m_sparseQueue != nullptr; }
@@ -168,6 +169,7 @@ namespace NRI
         vk::SampleCountFlagBits m_msaaSamples = vk::SampleCountFlagBits::e1;
         vk::raii::Device m_device = nullptr;
         bool m_shaderObjectsEnabled = false;
+        bool m_shaderStatsEnabled = false;
         bool m_pipelineStatisticsEnabled = false;
         bool m_memoryBudgetEnabled = false;
         CalibratedTimestamps m_calibratedTimestamps = CalibratedTimestamps::None;

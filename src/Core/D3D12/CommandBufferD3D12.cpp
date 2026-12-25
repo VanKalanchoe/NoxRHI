@@ -1147,9 +1147,27 @@ namespace NRI
         }
     }
 
+    // A compute list only takes the states its queue knows: anything else fails at Close, without a word about which resource it was.
+    static void reportComputeListState(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after, const std::string& passes)
+    {
+        constexpr UINT graphicsOnly = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+                                      D3D12_RESOURCE_STATE_DEPTH_READ;
+        if (((static_cast<UINT>(before) | static_cast<UINT>(after)) & graphicsOnly) == 0)
+            return;
+        wchar_t name[128]{};
+        UINT size = sizeof(name) - sizeof(wchar_t);
+        resource->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name);
+        std::string text;
+        for (const wchar_t* c = name; *c; ++c)
+            text.push_back(static_cast<char>(*c));
+        NRI_LOG_ERROR("D3D12: a compute list ({}) would take '{}' from state 0x{:x} to 0x{:x}, which only a graphics list can", passes, text,
+                      static_cast<UINT>(before), static_cast<UINT>(after));
+    }
+
     bool CommandBufferD3D12::resolveDeferredBarriers(CommandBuffer& fixupCmdBase)
     {
         auto& fixup = static_cast<CommandBufferD3D12&>(fixupCmdBase);
+        const bool isComputeList = m_allocator.getCommandListType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
         bool recorded = false;
         auto ensureOpen = [&]()
         {
@@ -1185,6 +1203,8 @@ namespace NRI
             if (globalState != firstState && !alreadyReadable)
             {
                 ensureOpen();
+                if (isComputeList)
+                    reportComputeListState(tex->getNativeResource(), globalState, firstState, m_debugPassList);
                 D3D12_RESOURCE_BARRIER b{};
                 b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 b.Transition.pResource = tex->getNativeResource();
@@ -1217,6 +1237,8 @@ namespace NRI
             if (globalState != firstState && firstState != D3D12_RESOURCE_STATE_COMMON && !canSkipReadSubset)
             {
                 ensureOpen();
+                if (isComputeList)
+                    reportComputeListState(buf->getNativeBuffer(), globalState, firstState, m_debugPassList);
                 D3D12_RESOURCE_BARRIER b{};
                 b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 b.Transition.pResource = buf->getNativeBuffer();

@@ -349,6 +349,13 @@ Two more checks of the Vulkan validation layer, by environment variable (Debug b
 - `NOXRHI_VK_DEBUG_PRINTF=1` -- `printf()` in shaders (Slang compiles it to `NonSemantic.DebugPrintf`) goes to the log as
   `Shader printf: ...`. Not together with GPU validation.
 
+One more for finding out why a shader is slow (any build, no SDK needed):
+
+- `NOXRHI_VK_SHADER_STATS=1` -- the driver's statistics of every shader, one log line each (`Shader stats <file>:<entry> [stage]: ...`):
+  register count, code size, spills, as far as the driver tells (NVIDIA and AMD do). Pipelines are built instead of shader objects, so
+  starting takes longer. The registers decide how many pixels the GPU works on at a time: a large struct loaded whole at the top of a
+  shader is held in them to its end; read through a pointer, each value costs a register only where it is used.
+
 ### Shader checks (`--shader-checks`): out-of-range indices reported instead of a lost device
 
 On Vulkan a buffer reference is a raw device address (BDA), so an out-of-range index faults the GPU: `ErrorDeviceLost`, often a frozen

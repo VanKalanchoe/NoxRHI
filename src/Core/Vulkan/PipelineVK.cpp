@@ -453,6 +453,44 @@ namespace NRI
         return compileSpirvCached(shaderDesc, compiler, m_deviceVK.getShaderCacheDir(), forceCompile);
     }
 
+    namespace
+    {
+        vk::PipelineCreateFlags2 pipelineFlags(const DeviceVK& device)
+        {
+            vk::PipelineCreateFlags2 flags = vk::PipelineCreateFlagBits2::eDescriptorHeapEXT;
+            if (device.areShaderStatsEnabled())
+                flags |= vk::PipelineCreateFlagBits2::eCaptureStatisticsKHR;
+            return flags;
+        }
+
+        // NOXRHI_VK_SHADER_STATS=1: the driver's statistics of each of the pipeline's shaders, one line each.
+        void logShaderStats(DeviceVK& device, const vk::raii::Pipeline& pipeline, const PipelineDesc& desc)
+        {
+            if (!device.areShaderStatsEnabled())
+                return;
+            std::string sources;
+            for (const ShaderStageDesc& shader : desc.shaders)
+                sources += (sources.empty() ? "" : ", ") + std::filesystem::path(shader.sourcePath).filename().string() + ":" + shader.entryPoint;
+            const auto executables = device.getDevice().getPipelineExecutablePropertiesKHR(vk::PipelineInfoKHR{ .pipeline = *pipeline });
+            for (uint32_t index = 0; index < executables.size(); ++index)
+            {
+                std::string line;
+                for (const auto& statistic : device.getDevice().getPipelineExecutableStatisticsKHR(vk::PipelineExecutableInfoKHR{ .pipeline = *pipeline, .executableIndex = index }))
+                {
+                    line += std::string(line.empty() ? "" : ", ") + statistic.name.data() + " ";
+                    switch (statistic.format)
+                    {
+                    case vk::PipelineExecutableStatisticFormatKHR::eBool32: line += statistic.value.b32 ? "yes" : "no"; break;
+                    case vk::PipelineExecutableStatisticFormatKHR::eInt64: line += std::to_string(statistic.value.i64); break;
+                    case vk::PipelineExecutableStatisticFormatKHR::eUint64: line += std::to_string(statistic.value.u64); break;
+                    default: line += std::to_string(statistic.value.f64); break;
+                    }
+                }
+                NRI_LOG_INFO("Shader stats {} [{}]: {}", sources, executables[index].name.data(), line);
+            }
+        }
+    }
+
     PipelineVK::PipelineVK(DeviceVK& device, const PipelineDesc& desc, ShaderCompiler& compiler) : m_deviceVK(device)
     {
         if (desc.shaders.empty())
@@ -1083,11 +1121,12 @@ namespace NRI
                     },
                     // With descriptor heaps we no longer need a pipeline layout
                     // This struct must be chained into pipeline creation to enable the use of heaps (allowing us to leave pipelineLayout empty)
-                    {.flags = vk::PipelineCreateFlagBits2::eDescriptorHeapEXT},
+                    {.flags = pipelineFlags(m_deviceVK)},
                     {.colorAttachmentCount = static_cast<uint32_t>(vkColorFormats.size()), .pColorAttachmentFormats = vkColorFormats.data(), .depthAttachmentFormat = depthFormat}
                 };
 
                 m_pipeline = vk::raii::Pipeline(m_deviceVK.getDevice(), nullptr, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
+                logShaderStats(m_deviceVK, m_pipeline, desc);
             }
         }
         else if (desc.type == PipelineType::Compute)
@@ -1172,10 +1211,11 @@ namespace NRI
                 .stage = computeShaderStageInfo,
                 .layout = nullptr
             },
-            {.flags = vk::PipelineCreateFlagBits2::eDescriptorHeapEXT}
+            {.flags = pipelineFlags(m_deviceVK)}
         };
 
         m_pipeline = vk::raii::Pipeline(m_deviceVK.getDevice(), nullptr, pipelineCreateInfoChain.get<vk::ComputePipelineCreateInfo>());
+        logShaderStats(m_deviceVK, m_pipeline, desc);
     }
 }
         else if (desc.type == PipelineType::RayTracing)

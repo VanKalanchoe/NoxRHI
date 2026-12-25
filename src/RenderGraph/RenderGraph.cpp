@@ -1079,6 +1079,25 @@ namespace nri
         auto markAccesses = [&](std::vector<uint8_t>& use, uint32_t from, uint32_t to)
         {
             use.assign(textureCount + m_Buffers.size(), 0);
+            // D3D12: what an earlier compute block writes comes out of it in a compute queue state, and only a graphics list can add the
+            // pixel shader state -- not while this block reads it. So a graphics pass that reads it too waits for this block. (Released
+            // before both blocks in the state they share, the first one could not leave PIXEL_SHADER_RESOURCE for its write: CommandList
+            // Close failed with the DDGI atlases, blended, then read by the screen probes and the RT reflections at once.)
+            std::vector<uint8_t> writtenBefore;
+            if (isD3D12)
+            {
+                writtenBefore.assign(use.size(), 0);
+                for (uint32_t position = 0; position < from; ++position)
+                {
+                    if (pass(position).Queue != NRI_QUEUE_COMPUTE)
+                        continue;
+                    for (const ResourceAccess& access : pass(position).Accesses)
+                    {
+                        if (access.IsWrite)
+                            writtenBefore[resourceKey(access)] = 1;
+                    }
+                }
+            }
             for (uint32_t position = from; position < to; ++position)
             {
                 for (const ResourceAccess& access : pass(position).Accesses)
@@ -1087,7 +1106,8 @@ namespace nri
                     // so concurrent TLAS reads on DIRECT and COMPUTE queues must be serialized via the fork/join fence.
                     const bool asConflict = isD3D12 && !access.IsTexture &&
                                             ((access.State.access & AccessBits::AccelerationStructureRead) != 0);
-                    use[resourceKey(access)] |= (access.IsWrite || asConflict) ? 2 : 1;
+                    const bool writtenConflict = isD3D12 && writtenBefore[resourceKey(access)] != 0;
+                    use[resourceKey(access)] |= (access.IsWrite || asConflict || writtenConflict) ? 2 : 1;
                 }
             }
         };
