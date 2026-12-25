@@ -1092,6 +1092,11 @@ void NRI_CALL nriCmdDispatch(NriCommandBuffer cmd, uint32_t groupCountX, uint32_
     if (cmd && cmd->impl && !cmd->skipWork) cmd->impl->dispatch(groupCountX, groupCountY, groupCountZ);
 }
 
+void NRI_CALL nriCmdDispatchIndirect(NriCommandBuffer cmd, NriBuffer indirectBuffer, uint64_t offset)
+{
+    if (cmd && cmd->impl && !cmd->skipWork && indirectBuffer && indirectBuffer->impl) cmd->impl->dispatchIndirect(*indirectBuffer->impl, offset);
+}
+
 void NRI_CALL nriCmdDrawMeshTasks(NriCommandBuffer cmd, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
     if (cmd && cmd->impl && !cmd->skipWork) cmd->impl->drawMeshTasks(groupCountX, groupCountY, groupCountZ);

@@ -224,7 +224,7 @@ namespace nri
 
         if (m_ResourceHeap)
         {
-            if (key.Usage == NRI_TEXTURE_USAGE_STORAGE)
+            if (key.Usage == NRI_TEXTURE_USAGE_STORAGE || key.ShaderWrite)
             {
                 m_ResourceHeap->registerTexture(texture->Handle, NRI_TEXTURE_USAGE_SHADER_RESOURCE);
                 for (uint32_t mip = 0; mip < key.MipLevels; ++mip)

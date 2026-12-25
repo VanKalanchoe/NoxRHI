@@ -16,6 +16,7 @@ namespace nri
         ImageFormat Format = NRI_FORMAT_NONE;
         TextureUsage Usage = NRI_TEXTURE_USAGE_COLOR_ATTACHMENT;
         uint32_t MipLevels = 1;
+        bool ShaderWrite = false;
 
         bool operator==(const RGTextureKey&) const = default;
     };

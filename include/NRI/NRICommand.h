@@ -261,6 +261,8 @@ NRI_API void NRI_CALL nriCmdBindIndexBuffer(NriCommandBuffer cmd, NriBuffer buff
 NRI_API void NRI_CALL nriCmdDraw(NriCommandBuffer cmd, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
 NRI_API void NRI_CALL nriCmdDrawIndexed(NriCommandBuffer cmd, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
 NRI_API void NRI_CALL nriCmdDispatch(NriCommandBuffer cmd, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);
+/* The group counts from the buffer: three uint32_t (x, y, z) at offset (a multiple of 4). A buffer of an INDIRECT usage. */
+NRI_API void NRI_CALL nriCmdDispatchIndirect(NriCommandBuffer cmd, NriBuffer indirectBuffer, uint64_t offset);
 
 NRI_API void NRI_CALL nriCmdCopyBuffer(NriCommandBuffer cmd, NriBuffer srcBuffer, NriBuffer dstBuffer, const NriBufferCopyRegion* region);
 NRI_API void NRI_CALL nriCmdCopyBufferRegions(NriCommandBuffer cmd, NriBuffer srcBuffer, NriBuffer dstBuffer, const NriBufferCopyRegion* regions, uint32_t regionCount);

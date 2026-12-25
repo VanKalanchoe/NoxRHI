@@ -63,6 +63,7 @@ namespace nri
         ImageFormat Format = NRI_FORMAT_NONE;
         TextureUsage Usage = NRI_TEXTURE_USAGE_COLOR_ATTACHMENT;
         uint32_t MipLevels = 1;
+        bool ShaderWrite = false; // a color attachment that shaders write too: it gets storage slots (a STORAGE texture always has them)
     };
 
     struct RGBufferDesc

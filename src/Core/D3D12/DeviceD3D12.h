@@ -82,6 +82,7 @@ namespace NRI
         // ExecuteIndirect's command signature for indirect mesh draws: one D3D12_DISPATCH_MESH_ARGUMENTS (three uint32 group counts, the
         // same bytes as Vulkan's VkDrawMeshTasksIndirectCommandEXT) every `stride` bytes. Created once per stride, kept for the device.
         ID3D12CommandSignature* getDispatchMeshSignature(uint32_t stride);
+        ID3D12CommandSignature* getDispatchSignature(); // one compute dispatch
         // Same as above, but each record begins with a uint32_t drawID written into root parameter 1 (b1, space0) before DispatchMesh.
         ID3D12CommandSignature* getDispatchMeshWithDrawIdSignature(uint32_t stride);
 
@@ -114,6 +115,7 @@ namespace NRI
 
         ComPtr<ID3D12RootSignature> m_globalRootSignature;
         std::mutex m_commandSignatureMutex;
+        ComPtr<ID3D12CommandSignature> m_dispatchSignature;
         std::unordered_map<uint32_t, ComPtr<ID3D12CommandSignature>> m_dispatchMeshSignatures;
         std::unordered_map<uint32_t, ComPtr<ID3D12CommandSignature>> m_dispatchMeshWithDrawIdSignatures;
         std::mutex m_fillBufferMutex;

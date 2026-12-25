@@ -681,6 +681,8 @@ namespace nri
             nriCmdDrawIndexed(m_handle, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
         }
         void dispatch(uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) { nriCmdDispatch(m_handle, gx, gy, gz); }
+        void dispatchIndirect(const Buffer& indirectBuffer, uint64_t offset = 0) { nriCmdDispatchIndirect(m_handle, indirectBuffer.handle(), offset); }
+        void dispatchIndirect(NriBuffer indirectBuffer, uint64_t offset = 0) { nriCmdDispatchIndirect(m_handle, indirectBuffer, offset); }
 
         void copyBuffer(const Buffer& src, const Buffer& dst, const BufferCopyRegion& region = {})
         {

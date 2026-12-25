@@ -1238,6 +1238,26 @@ namespace NRI
         m_hasEncodedWorkSinceLastBarrier = true;
     }
 
+    void CommandBufferMTL::dispatchIndirect(Buffer& indirectBuffer, uint64_t offset)
+    {
+        if (!m_computePipeline)
+            return;
+        MTL4::ComputeCommandEncoder* enc = ensureComputeEncoder();
+        MTL::ComputePipelineState* pso = m_computePipeline->getComputePipeline();
+        if (!pso)
+            return;
+        if (pso != m_lastBoundComputePso)
+        {
+            enc->setComputePipelineState(pso);
+            m_lastBoundComputePso = pso;
+        }
+        bindArgumentsForCompute(enc);
+        enc->dispatchThreadgroups(
+            indirectBuffer.getDeviceAddress() + offset,
+            m_computePipeline->getComputeThreadgroupSize());
+        m_hasEncodedWorkSinceLastBarrier = true;
+    }
+
     void CommandBufferMTL::traceRays(const StridedDeviceAddressRegion&, const StridedDeviceAddressRegion&, const StridedDeviceAddressRegion&,
                                      const StridedDeviceAddressRegion&, uint32_t, uint32_t, uint32_t)
     {

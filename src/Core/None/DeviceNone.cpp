@@ -323,6 +323,7 @@ namespace NRI
             void drawMeshTasksIndirectCount(Buffer&, uint64_t, Buffer&, uint64_t, uint32_t, uint32_t) override {}
             void drawMeshTasksIndirectCountWithDrawId(Buffer&, uint64_t, Buffer&, uint64_t, uint32_t, uint32_t) override {}
             void dispatch(uint32_t, uint32_t, uint32_t) override {}
+            void dispatchIndirect(Buffer&, uint64_t) override {}
             void traceRays(const StridedDeviceAddressRegion&, const StridedDeviceAddressRegion&,
                            const StridedDeviceAddressRegion&, const StridedDeviceAddressRegion&,
                            uint32_t, uint32_t, uint32_t) override {}

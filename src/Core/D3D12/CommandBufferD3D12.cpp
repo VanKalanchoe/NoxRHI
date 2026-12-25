@@ -516,6 +516,16 @@ namespace NRI
         m_cmdList->Dispatch(groupCountX, groupCountY, groupCountZ);
     }
 
+    void CommandBufferD3D12::dispatchIndirect(Buffer& indirectBuffer, uint64_t offset)
+    {
+        ID3D12CommandSignature* signature = m_deviceD3D12.getDispatchSignature();
+        if (!signature)
+            return;
+        auto& d3dBuffer = static_cast<BufferD3D12&>(indirectBuffer);
+        transitionBufferState(d3dBuffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        m_cmdList->ExecuteIndirect(signature, 1, d3dBuffer.getNativeBuffer(), offset, nullptr, 0);
+    }
+
     void CommandBufferD3D12::traceRays(const StridedDeviceAddressRegion& rayGen, const StridedDeviceAddressRegion& miss,
                                        const StridedDeviceAddressRegion& hitGroup, const StridedDeviceAddressRegion& callable,
                                        uint32_t width, uint32_t height, uint32_t depth)

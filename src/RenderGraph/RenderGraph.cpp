@@ -438,6 +438,7 @@ namespace nri
         key.Format = desc.Format;
         key.Usage = desc.Usage;
         key.MipLevels = desc.MipLevels;
+        key.ShaderWrite = desc.ShaderWrite;
         return key;
     }
 

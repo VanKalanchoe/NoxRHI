@@ -533,6 +533,7 @@ namespace NRI
         }
         {
             std::lock_guard lock(m_commandSignatureMutex);
+            m_dispatchSignature.Reset();
             m_dispatchMeshSignatures.clear();
             m_dispatchMeshWithDrawIdSignatures.clear();
         }
@@ -542,6 +543,27 @@ namespace NRI
             m_fillBufferRootSignature.Reset();
         }
         m_allocator.reset();
+    }
+
+    ID3D12CommandSignature* DeviceD3D12::getDispatchSignature()
+    {
+        std::lock_guard lock(m_commandSignatureMutex);
+        if (!m_dispatchSignature)
+        {
+            D3D12_INDIRECT_ARGUMENT_DESC argument{};
+            argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+            D3D12_COMMAND_SIGNATURE_DESC desc{};
+            desc.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
+            desc.NumArgumentDescs = 1;
+            desc.pArgumentDescs = &argument;
+            const HRESULT result = m_device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&m_dispatchSignature));
+            if (FAILED(result))
+            {
+                NRI_LOG_ERROR("DeviceD3D12: CreateCommandSignature (Dispatch) failed: 0x{:08X}", uint32_t(result));
+                m_dispatchSignature.Reset();
+            }
+        }
+        return m_dispatchSignature.Get();
     }
 
     ID3D12CommandSignature* DeviceD3D12::getDispatchMeshSignature(uint32_t stride)
