@@ -2,6 +2,7 @@
 #include "DeviceD3D12.h"
 #include "TextureD3D12.h"
 #include "../../Extensions/ShaderCompiler/ShaderCompiler.h"
+#include "../ShaderCacheFiles.h"
 
 #include <algorithm>
 #include <chrono>
@@ -292,6 +293,7 @@ namespace NRI
                         file.read(data.data(), static_cast<std::streamsize>(size));
                     if (!data.empty())
                     {
+                        ShaderCacheFiles::MarkUsed(binaryPath);
                         NRI_LOG_INFO("PipelineD3D12 loading shader binary: {}", binaryPath.string());
                         return data;
                     }

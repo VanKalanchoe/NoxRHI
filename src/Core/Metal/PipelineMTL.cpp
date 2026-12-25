@@ -2,6 +2,7 @@
 #include "DeviceMTL.h"
 #include "../Hash.h"
 #include "../Log.h"
+#include "../ShaderCacheFiles.h"
 #include "../../Extensions/ShaderCompiler/ShaderCompiler.h"
 
 #include <algorithm>
@@ -95,6 +96,7 @@ namespace NRI
             }
             if (!file)
                 return false;
+            ShaderCacheFiles::MarkUsed(path);
 
             const std::streamoff fileSize = file.tellg();
             if (fileSize < static_cast<std::streamoff>(sizeof(CachedMetalStageHeader)))

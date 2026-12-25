@@ -23,6 +23,7 @@
 #include "CHandles.h"
 #include "Log.h"
 #include "ShaderBindingTable.h"
+#include "ShaderCacheFiles.h"
 
 namespace
 {
@@ -2244,6 +2245,25 @@ void NRI_CALL nriShaderCompilerAddSearchPath(NriShaderCompiler compiler, const c
 bool NRI_CALL nriShaderCompilerCanCompile(NriShaderCompiler compiler)
 {
     return compiler && compiler->impl ? compiler->impl->canCompile() : false;
+}
+
+uint32_t NRI_CALL nriPruneShaderCache(const char* cacheDir, uint32_t unusedDays, uint32_t keepVersions, uint64_t* outBytes)
+{
+    if (outBytes)
+        *outBytes = 0;
+    if (!cacheDir || cacheDir[0] == '\0')
+        return 0;
+    try
+    {
+        const auto result = NRI::ShaderCacheFiles::Prune(cacheDir, std::chrono::hours(24ull * unusedDays), keepVersions);
+        if (outBytes)
+            *outBytes = result.Bytes;
+        return result.Files;
+    }
+    catch (const std::exception&) // (out of memory: the cache stays as it is)
+    {
+        return 0;
+    }
 }
 
 uint64_t NRI_CALL nriShaderCompilerSourceHash(NriShaderCompiler compiler, const char* path)

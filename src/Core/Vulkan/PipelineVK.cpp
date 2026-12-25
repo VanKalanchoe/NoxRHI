@@ -17,6 +17,7 @@
 #include "DeviceVK.h"
 #include "../Log.h"
 #include "../Hash.h"
+#include "../ShaderCacheFiles.h"
 #include "../../Extensions/ShaderCompiler/ShaderCompiler.h"
 #include <future>
 
@@ -122,6 +123,7 @@ namespace NRI
             NRI_LOG_WARN("PipelineVK: cannot read the shader binary {} (compiled again)", path.string());
             return {};
         }
+        ShaderCacheFiles::MarkUsed(path);
 
         size_t size = file.tellg();
         file.seekg(0);
