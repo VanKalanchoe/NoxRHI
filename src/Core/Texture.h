@@ -49,7 +49,9 @@ namespace NRI
         BC7_UNorm_SRGB,
 
         // Appended (the values above are stored in cooked files): one 8-bit channel (UI glyph coverage).
-        R8_UNORM
+        R8_UNORM,
+        // Light in 4 bytes: three small floats, no sign and no alpha (reads 1).
+        B10G11R11_UFLOAT
     };
 
     enum class TextureLayout : uint8_t
@@ -123,6 +125,7 @@ namespace NRI
         case ImageFormat::R32G32B32A32_UINT:
         case ImageFormat::R32G32B32A32_SFLOAT: outBlockBytes = 16; break;
         case ImageFormat::R8_UNORM: outBlockBytes = 1; break;
+        case ImageFormat::B10G11R11_UFLOAT: outBlockBytes = 4; break;
         case ImageFormat::BC1_UNorm:
         case ImageFormat::BC1_UNorm_SRGB:
         case ImageFormat::BC4_UNorm:

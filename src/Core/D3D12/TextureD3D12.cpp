@@ -23,6 +23,7 @@ namespace NRI
         case ImageFormat::R16G16B16A16_SFLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
         case ImageFormat::R32G32B32A32_SFLOAT: return DXGI_FORMAT_R32G32B32A32_FLOAT;
         case ImageFormat::R8_UNORM: return DXGI_FORMAT_R8_UNORM;
+        case ImageFormat::B10G11R11_UFLOAT: return DXGI_FORMAT_R11G11B10_FLOAT;
         case ImageFormat::R32G32_SFLOAT: return DXGI_FORMAT_R32G32_FLOAT;
         case ImageFormat::R32SINT: return DXGI_FORMAT_R32_SINT;
         case ImageFormat::R32G32_UINT: return DXGI_FORMAT_R32G32_UINT;

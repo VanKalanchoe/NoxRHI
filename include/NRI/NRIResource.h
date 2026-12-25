@@ -87,7 +87,8 @@ typedef enum NriImageFormat
     NRI_FORMAT_BC6H_SF16 = 28,
     NRI_FORMAT_BC7_UNORM = 29,
     NRI_FORMAT_BC7_UNORM_SRGB = 30,
-    NRI_FORMAT_R8_UNORM = 31 // one 8-bit channel (UI glyph coverage); appended: the values above are stored in cooked files
+    NRI_FORMAT_R8_UNORM = 31, // one 8-bit channel (UI glyph coverage); appended: the values above are stored in cooked files
+    NRI_FORMAT_B10G11R11_UFLOAT = 32 // light in 4 bytes: three small floats, no sign and no alpha (reads 1)
 } NriImageFormat;
 
 typedef enum NriTextureLayout

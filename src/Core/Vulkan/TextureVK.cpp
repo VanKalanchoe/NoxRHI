@@ -33,6 +33,7 @@ namespace NRI
         case ImageFormat::R16G16B16A16_SFLOAT: return vk::Format::eR16G16B16A16Sfloat;
         case ImageFormat::R32G32B32A32_SFLOAT: return vk::Format::eR32G32B32A32Sfloat;
         case ImageFormat::R8_UNORM: return vk::Format::eR8Unorm;
+        case ImageFormat::B10G11R11_UFLOAT: return vk::Format::eB10G11R11UfloatPack32;
             
         // tinyddsloader formats
         case ImageFormat::BC1_UNorm: return vk::Format::eBc1RgbaUnormBlock;

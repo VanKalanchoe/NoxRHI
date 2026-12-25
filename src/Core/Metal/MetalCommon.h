@@ -61,6 +61,7 @@ namespace NRI
         case ImageFormat::RGBA8:             return MTL::PixelFormatRGBA8Unorm;
         case ImageFormat::SRGBA8:            return MTL::PixelFormatRGBA8Unorm_sRGB;
         case ImageFormat::R8_UNORM:          return MTL::PixelFormatR8Unorm;
+        case ImageFormat::B10G11R11_UFLOAT:  return MTL::PixelFormatRG11B10Float;
         case ImageFormat::R16_SFLOAT:        return MTL::PixelFormatR16Float;
         case ImageFormat::R32_SFLOAT:
             return usage == TextureUsage::DepthStencilAttachment ? MTL::PixelFormatDepth32Float : MTL::PixelFormatR32Float;
