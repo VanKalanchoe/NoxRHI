@@ -623,6 +623,11 @@ namespace NRI
         m_commandBuffers[m_currentFrameIndex].dispatch(groupCountX, groupCountY, groupCountZ);
     }
 
+    void CommandBufferVK::dispatchIndirect(Buffer& indirectBuffer, uint64_t offset)
+    {
+        m_commandBuffers[m_currentFrameIndex].dispatchIndirect(dynamic_cast<BufferVK&>(indirectBuffer).getNativeBuffer(), offset);
+    }
+
     void CommandBufferVK::traceRays(const StridedDeviceAddressRegion& rayGen, const StridedDeviceAddressRegion& miss, const StridedDeviceAddressRegion& hitGroup, const StridedDeviceAddressRegion& callable, uint32_t width, uint32_t height, uint32_t depth)
     {
         vk::StridedDeviceAddressRegionKHR vkRaygen{
